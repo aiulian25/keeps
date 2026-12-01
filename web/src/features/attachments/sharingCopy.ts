@@ -21,7 +21,19 @@ export interface SharingPage {
 
 const RENDER_WIDTH = 1240;
 const PHOTO_MAXIMUM_EDGE = 2000;
-export const SHARING_PAGES_MAXIMUM = 30;
+const SHARING_PAGES_MAXIMUM = 30;
+// An A4 page drawn at RENDER_WIDTH (297/210 of the width).
+const A4_HEIGHT_AT_RENDER_WIDTH = 1754;
+// Safari draws nothing on a larger canvas, and nothing bigger is needed for a
+// receipt: a page this size is over ten A4 pages tall.
+const PAGE_PIXELS_MAXIMUM = 16_777_216;
+// As much as 30 A4 pages, so the longest normal document still fits while
+// unusual page shapes can't make the browser hold more than that.
+const TOTAL_PIXELS_MAXIMUM =
+  SHARING_PAGES_MAXIMUM * RENDER_WIDTH * A4_HEIGHT_AT_RENDER_WIDTH;
+const BYTES_PER_MEGABYTE = 1_048_576;
+const OUTPUT_MEGABYTES_MAXIMUM = 64;
+const OUTPUT_BYTES_MAXIMUM = OUTPUT_MEGABYTES_MAXIMUM * BYTES_PER_MEGABYTE;
 const JPEG_QUALITY = 0.85;
 const POINTS_PER_INCH = 72;
 const RENDER_DOTS_PER_INCH = 150;
@@ -45,19 +57,36 @@ function blankCanvas(width: number, height: number) {
   return canvas;
 }
 
-/** Renders up to SHARING_PAGES_MAXIMUM pages of a PDF at a fixed width. */
-export async function renderPdfPages(bytes: ArrayBuffer) {
+/** The copy would be bigger than a browser download should hold. */
+export class SharingCopyTooLarge extends Error {}
+
+/**
+ * Renders a PDF's pages at a fixed width, in order, while they fit the pixel
+ * budget. Each page's size is checked before it is drawn, so an extreme page
+ * is never rasterised; rendering stops at the first page that doesn't fit.
+ */
+export async function renderPdfPages(bytes: ArrayBuffer, signal: AbortSignal) {
   const task = await openPdf(bytes);
   try {
     const pdf = await task.promise;
     const count = Math.min(pdf.numPages, SHARING_PAGES_MAXIMUM);
     const pages: HTMLCanvasElement[] = [];
+    let usedPixels = 0;
     for (let number = 1; number <= count; number++) {
+      signal.throwIfAborted();
       const page = await pdf.getPage(number);
       const unscaled = page.getViewport({ scale: 1 });
       const viewport = page.getViewport({
         scale: RENDER_WIDTH / unscaled.width,
       });
+      const pixels = Math.round(viewport.width) * Math.round(viewport.height);
+      const fits =
+        pixels <= PAGE_PIXELS_MAXIMUM &&
+        usedPixels + pixels <= TOTAL_PIXELS_MAXIMUM;
+      if (!fits) {
+        break;
+      }
+      usedPixels += pixels;
       const canvas = blankCanvas(viewport.width, viewport.height);
       await page.render({ canvas, viewport }).promise;
       pages.push(canvas);
@@ -124,11 +153,15 @@ async function jpegBytes(canvas: HTMLCanvasElement) {
 async function redactedJpeg(page: SharingPage) {
   const output = blankCanvas(page.canvas.width, page.canvas.height);
   paintRedacted(output, page.canvas, page.boxes);
-  return {
+  const encoded = {
     jpeg: await jpegBytes(output),
     width: output.width,
     height: output.height,
   };
+  // Lets the browser free this page's pixels before the next one is drawn.
+  output.width = 0;
+  output.height = 0;
+  return encoded;
 }
 
 /** A minimal PDF with one full-page JPEG per page and no /Info metadata. */
@@ -204,10 +237,26 @@ export function imagesToPdf(
   return output;
 }
 
-/** The finished sharing copy as a downloadable file. */
-export async function buildSharingCopy(pages: SharingPage[], asPdf: boolean) {
-  const included = pages.filter((page) => page.include);
-  const rendered = await Promise.all(included.map(redactedJpeg));
+/**
+ * The finished sharing copy as a downloadable file. Pages are encoded one at
+ * a time, so only one extra page of pixels exists at once.
+ */
+export async function buildSharingCopy(
+  pages: SharingPage[],
+  asPdf: boolean,
+  signal: AbortSignal,
+) {
+  const rendered: Awaited<ReturnType<typeof redactedJpeg>>[] = [];
+  let outputBytes = 0;
+  for (const page of pages.filter((candidate) => candidate.include)) {
+    signal.throwIfAborted();
+    const encoded = await redactedJpeg(page);
+    outputBytes += encoded.jpeg.length;
+    if (outputBytes > OUTPUT_BYTES_MAXIMUM) {
+      throw new SharingCopyTooLarge();
+    }
+    rendered.push(encoded);
+  }
   if (!asPdf) {
     return new Blob([rendered[0].jpeg as BlobPart], { type: "image/jpeg" });
   }

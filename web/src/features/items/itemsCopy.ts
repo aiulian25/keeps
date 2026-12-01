@@ -47,6 +47,8 @@ export const ITEMS_COPY = {
   move: "Move",
   movedTo: (room: string) => `Moved to ${room}`,
   movedOutOfRoom: "No longer in a room",
+  undoSkipped:
+    "Not undone: the item was moved or changed again since. The list shows where it is now.",
   moveFailed:
     "Couldn't move the item. It may have been changed somewhere else; try again.",
 } as const;

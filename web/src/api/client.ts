@@ -7,6 +7,9 @@ const IDEMPOTENCY_HEADER = "Idempotency-Key";
 const IF_MATCH_HEADER = "If-Match";
 export const STATUS_UNAUTHORIZED = 401;
 export const STATUS_NOT_FOUND = 404;
+export const STATUS_CONFLICT = 409;
+/** The item changed since the revision a save was based on. */
+export const EDIT_CONFLICT_CODE = "edit_conflict";
 const STATUS_NO_CONTENT = 204;
 const STATUS_SUCCESS_MINIMUM = 200;
 const STATUS_SUCCESS_LIMIT = 300;

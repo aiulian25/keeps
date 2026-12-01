@@ -779,6 +779,70 @@ test.describe("signed in", () => {
     expect(saved.notes).toBe("Six steps");
   });
 
+  test("Undo doesn't take back a later move made in another tab", async ({
+    page,
+    context,
+  }) => {
+    await page.goto("/items");
+    const seeded = await page.evaluate(async () => {
+      const session = await (await fetch("/api/v1/session")).json();
+      const post = async (path: string, body: object) => {
+        const response = await fetch(path, {
+          method: "POST",
+          headers: {
+            "X-CSRF-Token": session.csrfToken,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(body),
+        });
+        if (!response.ok) throw new Error(`${path} ${response.status}`);
+        return response.json();
+      };
+      const hallway = await post("/api/v1/groups/rooms", { name: "Hallway" });
+      await post("/api/v1/groups/rooms", { name: "Cellar" });
+      await post("/api/v1/groups/rooms", { name: "Balcony" });
+      const stool = await post("/api/v1/items", {
+        name: "Step stool",
+        room: "Hallway",
+      });
+      return { hallway: hallway.id as number, stool: stool.id as number };
+    });
+
+    await page.goto(`/items?room=${seeded.hallway}`);
+    await page.getByRole("button", { name: "Actions for Step stool" }).click();
+    await page.getByRole("menuitem", { name: "Move to another room" }).click();
+    const dialog = page.getByRole("dialog", { name: "Move Step stool" });
+    await dialog.getByLabel("Room").selectOption("Cellar");
+    await dialog.getByRole("button", { name: "Move" }).click();
+    await expect(page.getByText("Moved to Cellar")).toBeVisible();
+
+    // Another tab moves it on before Undo is pressed here.
+    const other = await context.newPage();
+    await other.goto("/items");
+    await other.evaluate(async (itemId) => {
+      const session = await (await fetch("/api/v1/session")).json();
+      const item = await (await fetch(`/api/v1/items/${itemId}`)).json();
+      const response = await fetch(`/api/v1/items/${itemId}`, {
+        method: "PUT",
+        headers: {
+          "X-CSRF-Token": session.csrfToken,
+          "Content-Type": "application/json",
+          "If-Match": `"${item.revision}"`,
+        },
+        body: JSON.stringify({ name: item.name, room: "Balcony" }),
+      });
+      if (!response.ok) throw new Error(`move ${response.status}`);
+    }, seeded.stool);
+    await other.close();
+
+    await page.getByRole("button", { name: "Undo" }).click();
+    await expect(page.getByText(/^Not undone/)).toBeVisible();
+    const saved = await (
+      await page.request.get(`/api/v1/items/${seeded.stool}`)
+    ).json();
+    expect(saved.room?.name).toBe("Balcony");
+  });
+
   test("a preset fills only empty details and keeps what was typed", async ({
     page,
     context,
@@ -1454,14 +1518,19 @@ test.describe("photos and documents", () => {
     ]);
   }
 
-  function simplePdf(text: string) {
+  // A PDF with one page per [width, height] in points, each showing text.
+  function pdfWithPages(sizes: [number, number][], text: string) {
     const stream = `BT /F1 24 Tf 72 720 Td (${text}) Tj ET`;
+    const pageObject = (index: number) => 4 + index * 2;
+    const kids = sizes.map((_, index) => `${pageObject(index)} 0 R`);
     const objects = [
       "<< /Type /Catalog /Pages 2 0 R >>",
-      "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-      "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
-      `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
+      `<< /Type /Pages /Kids [${kids.join(" ")}] /Count ${sizes.length} >>`,
       "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+      ...sizes.flatMap(([width, height], index) => [
+        `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${width} ${height}] /Contents ${pageObject(index) + 1} 0 R /Resources << /Font << /F1 3 0 R >> >> >>`,
+        `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
+      ]),
     ];
     let body = "%PDF-1.4\n";
     const offsets: number[] = [];
@@ -1473,6 +1542,10 @@ test.describe("photos and documents", () => {
     body += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${offsets.map((offset) => `${String(offset).padStart(10, "0")} 00000 n \n`).join("")}`;
     body += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`;
     return Buffer.from(body, "binary");
+  }
+
+  function simplePdf(text: string) {
+    return pdfWithPages([[612, 792]], text);
   }
 
   test("a manual can be added from a card under the photos, when creating an item and when editing it", async ({
@@ -2056,6 +2129,80 @@ test.describe("photos and documents", () => {
     });
     await expect(viewer.getByText("1 page")).toBeVisible({ timeout: 15_000 });
     await page.keyboard.press("Escape");
+  });
+
+  test("a sharing copy takes only the pages that fit its size budget, and refuses a page too tall to draw", async ({
+    page,
+  }) => {
+    // Over the per-page limit (1240 × 24800 pixels), though within the total.
+    const tooTall: [number, number] = [100, 2000];
+    // Each page fits on its own (1240 × 12400 pixels); five together don't.
+    const long: [number, number] = [100, 1000];
+    const pdf = (name: string, sizes: [number, number][]) => ({
+      name,
+      mimeType: "application/pdf",
+      buffer: pdfWithPages(sizes, "Receipt"),
+    });
+    await page.goto("/add/manual");
+    await page.getByLabel(/^Name/).fill("Thermal printer with long receipts");
+    await page
+      .getByLabel(/Add a manual or other document/)
+      .setInputFiles([
+        pdf("too-tall.pdf", [tooTall]),
+        pdf("then-too-tall.pdf", [[612, 792], tooTall]),
+        pdf("long-pages.pdf", [long, long, long, long, long]),
+      ]);
+    await expect(page.getByText("long-pages.pdf")).toBeVisible();
+    await page.getByRole("button", { name: "Save item" }).click();
+    await expect(
+      page.getByRole("heading", { name: "Thermal printer with long receipts" }),
+    ).toBeVisible();
+    const open = async (filename: string) => {
+      await page.goto("/documents");
+      await page
+        .getByRole("button", { name: `Create a sharing copy of ${filename}` })
+        .click();
+      return page.getByRole("dialog", {
+        name: `Sharing copy of ${filename}`,
+      });
+    };
+
+    let dialog = await open("too-tall.pdf");
+    await expect(
+      dialog.getByText(/pages are too large for a sharing copy/),
+    ).toBeVisible();
+    await expect(
+      dialog.getByRole("button", { name: "Download sharing copy" }),
+    ).toBeDisabled();
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+
+    dialog = await open("then-too-tall.pdf");
+    await expect(dialog.getByRole("img", { name: "Page 1" })).toBeVisible();
+    await expect(
+      dialog.getByText(
+        "Only the first 1 of 2 pages can go into a sharing copy.",
+      ),
+    ).toBeVisible();
+    await expect(dialog.getByRole("img", { name: "Page 2" })).toHaveCount(0);
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+
+    dialog = await open("long-pages.pdf");
+    await expect(dialog.getByRole("img", { name: "Page 4" })).toBeVisible();
+    await expect(
+      dialog.getByText(
+        "Only the first 4 of 5 pages can go into a sharing copy.",
+      ),
+    ).toBeVisible();
+    await expect(dialog.getByRole("img", { name: "Page 5" })).toHaveCount(0);
+    const downloadPromise = page.waitForEvent("download");
+    await dialog.getByRole("button", { name: "Download sharing copy" }).click();
+    const download = await downloadPromise;
+    const copyPath = path.join(dataDirectory, download.suggestedFilename());
+    await download.saveAs(copyPath);
+    const pageCount = readFileSync(copyPath)
+      .toString("latin1")
+      .match(/\/Type \/Page\b(?!s)/g);
+    expect(pageCount).toHaveLength(4);
   });
 
   test("trashing from a long list keeps every other item reachable, and Undo brings it back", async ({

@@ -4,7 +4,8 @@
 # certificate. See docs/install.md.
 services:
   keeps:
-    image: ghcr.io/aiulian25/keeps:0 # the newest 0.x; see docs/upgrade.md
+    # One exact release, by version and digest; set KEEPS_IMAGE in .env to change it (see docs/upgrade.md).
+    image: ${KEEPS_IMAGE:-ghcr.io/aiulian25/keeps:0.4.0@sha256:fd25cb7de732a0b647854f0331a657955504d9d72486703e1e8a97cdecc21808}
     user: "74532:74532"
     read_only: true
     cap_drop: [ALL]

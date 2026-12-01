@@ -7,7 +7,11 @@ import {
   useNavigate,
   useParams,
 } from "react-router";
-import { ApiError } from "../../api/client";
+import {
+  ApiError,
+  EDIT_CONFLICT_CODE,
+  STATUS_CONFLICT,
+} from "../../api/client";
 import { itemsApi } from "../../api/endpoints";
 import type { Attachment, Item, ItemInput, Money } from "../../api/types";
 import {
@@ -39,9 +43,6 @@ import { PhotoGallery } from "./PhotoGallery";
 import { useItem, useItemHistory } from "./useItem";
 import { useTrashItem } from "./useTrashItem";
 import styles from "./ItemDetail.module.css";
-
-const CONFLICT_CODE = "edit_conflict";
-const STATUS_CONFLICT = 409;
 
 type Mode = "view" | "edit";
 
@@ -182,7 +183,7 @@ function ItemDetail({ item, onItemChange, reload }: ItemDetailProps) {
   };
 
   const showSaveError = (error: unknown) => {
-    if (error instanceof ApiError && error.code === CONFLICT_CODE) {
+    if (error instanceof ApiError && error.code === EDIT_CONFLICT_CODE) {
       setConflict({ stage: "detected" });
       return;
     }
@@ -236,14 +237,14 @@ function ItemDetail({ item, onItemChange, reload }: ItemDetailProps) {
       );
     } catch (error) {
       const conflicted =
-        error instanceof ApiError && error.code === CONFLICT_CODE;
+        error instanceof ApiError && error.code === EDIT_CONFLICT_CODE;
       if (!conflicted) {
         throw error;
       }
       await reload();
       throw new ApiError(
         STATUS_CONFLICT,
-        CONFLICT_CODE,
+        EDIT_CONFLICT_CODE,
         DETAIL_COPY.priceConflict,
       );
     }

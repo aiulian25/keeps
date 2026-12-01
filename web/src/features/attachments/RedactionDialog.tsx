@@ -16,7 +16,7 @@ import {
   paintRedacted,
   renderPdfPages,
   renderPhoto,
-  SHARING_PAGES_MAXIMUM,
+  SharingCopyTooLarge,
   sharingFilename,
   type Box,
   type SharingPage,
@@ -34,6 +34,10 @@ export const REDACTION_COPY = {
     "The copy is a picture of each page: covered parts are gone for good, and its text can't be selected or searched. Your original stays as it is.",
   loading: "Preparing the pages…",
   failed: "This file couldn't be opened for a sharing copy.",
+  tooLarge:
+    "This document's pages are too large for a sharing copy. Download the original instead, or share a photo of the part you need.",
+  outputTooLarge:
+    "This sharing copy would be too large to download. Leave out some pages and try again.",
   truncated: (shown: number, total: number) =>
     `Only the first ${shown} of ${total} pages can go into a sharing copy.`,
   page: (number: number) => `Page ${number}`,
@@ -198,11 +202,24 @@ export function RedactionDialog({
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [drawingPage, setDrawingPage] = useState<number | null>(null);
+  const downloads = useRef<AbortController | null>(null);
   const isPdf = attachment.mediaType === PDF_MEDIA_TYPE;
 
+  // Closing the dialog stops a download still being encoded.
   useEffect(() => {
-    let current = true;
-    fetch(attachmentUrl(attachment.id), { credentials: "same-origin" })
+    const controller = new AbortController();
+    downloads.current = controller;
+    return () => controller.abort();
+  }, []);
+
+  // Closing the dialog also stops pages still being drawn.
+  useEffect(() => {
+    const controller = new AbortController();
+    const current = () => !controller.signal.aborted;
+    fetch(attachmentUrl(attachment.id), {
+      credentials: "same-origin",
+      signal: controller.signal,
+    })
       .then((response) => {
         if (!response.ok) {
           throw new Error(String(response.status));
@@ -211,23 +228,29 @@ export function RedactionDialog({
       })
       .then(async (content) => {
         if (isPdf) {
-          const rendered = await renderPdfPages(await content.arrayBuffer());
+          const rendered = await renderPdfPages(
+            await content.arrayBuffer(),
+            controller.signal,
+          );
           return { canvases: rendered.pages, total: rendered.total };
         }
         return { canvases: [await renderPhoto(content)], total: 1 };
       })
       .then(({ canvases, total: count }) => {
-        if (current) {
-          setPages(
-            canvases.map((canvas) => ({ canvas, include: true, boxes: [] })),
-          );
-          setTotal(count);
+        if (!current()) {
+          return;
         }
+        if (canvases.length === 0) {
+          setError(REDACTION_COPY.tooLarge);
+          return;
+        }
+        setPages(
+          canvases.map((canvas) => ({ canvas, include: true, boxes: [] })),
+        );
+        setTotal(count);
       })
-      .catch(() => current && setError(REDACTION_COPY.failed));
-    return () => {
-      current = false;
-    };
+      .catch(() => current() && setError(REDACTION_COPY.failed));
+    return () => controller.abort();
   }, [attachment.id, isPdf]);
 
   const update = (index: number, page: SharingPage) =>
@@ -240,10 +263,14 @@ export function RedactionDialog({
       setError(REDACTION_COPY.noPages);
       return;
     }
+    const signal = downloads.current?.signal;
+    if (!signal) {
+      return;
+    }
     setBusy(true);
     setError("");
     try {
-      const blob = await buildSharingCopy(pages, isPdf);
+      const blob = await buildSharingCopy(pages, isPdf, signal);
       const link = document.createElement("a");
       link.href = URL.createObjectURL(blob);
       link.download = sharingFilename(attachment.filename, isPdf);
@@ -251,8 +278,11 @@ export function RedactionDialog({
       link.click();
       link.remove();
       URL.revokeObjectURL(link.href);
-    } catch {
-      setError(REDACTION_COPY.failed);
+    } catch (caught) {
+      const tooLarge = caught instanceof SharingCopyTooLarge;
+      setError(
+        tooLarge ? REDACTION_COPY.outputTooLarge : REDACTION_COPY.failed,
+      );
     } finally {
       setBusy(false);
     }
@@ -285,9 +315,9 @@ export function RedactionDialog({
         {pages === null && !error && (
           <p className="muted">{REDACTION_COPY.loading}</p>
         )}
-        {total > SHARING_PAGES_MAXIMUM && (
+        {pages && pages.length < total && (
           <p className="muted small">
-            {REDACTION_COPY.truncated(SHARING_PAGES_MAXIMUM, total)}
+            {REDACTION_COPY.truncated(pages.length, total)}
           </p>
         )}
         {pages && (

@@ -1,7 +1,17 @@
 # Upgrading Keeps
 
+The compose files run one exact release, pinned by version and digest (`ghcr.io/aiulian25/keeps:<version>@sha256:<digest>`). The same file always runs the same image, so you can always tell which one is deployed and go back to it. Keeps never updates itself.
+
 1. **Back up first**: **Account → Data → Back up now**, or run `docker compose run --rm keeps backup ...` (see install.md).
-2. Pull and restart. The compose file follows `ghcr.io/aiulian25/keeps:0`, the newest 0.x release:
+2. In `.env`, set `KEEPS_IMAGE` to the release you want from the [list below](#releases):
+
+   ```dotenv
+   KEEPS_IMAGE=ghcr.io/aiulian25/keeps:<version>@sha256:<digest>
+   ```
+
+   Downloading the newest `docker-compose.yml` instead works too: it pins the newest release.
+
+3. Pull and restart:
 
    ```bash
    docker compose pull
@@ -11,7 +21,7 @@
    docker compose up -d
    ```
 
-3. Check the logs, then sign in:
+4. Check the logs, then sign in. **Account → Data → About Keeps** shows the version:
 
    ```bash
    docker compose logs keeps
@@ -23,7 +33,25 @@ Before changing the database layout, Keeps saves a copy in `/data/backups/pre-mi
 
 Keeps refuses to open a database written by a newer version. It will not run an old binary on a newer schema. To go back:
 
-1. Change the image line in `docker-compose.yml` to the exact version you had, for example `ghcr.io/aiulian25/keeps:0.1.0`.
-2. Restore the backup you made before upgrading (see recovery.md).
+1. Set `KEEPS_IMAGE` in `.env` back to the release you had, from the list below, and run `docker compose up -d`.
+2. If the newer release changed the database (the list says so), restore the backup you made before upgrading first (see recovery.md).
 
-Keeps never updates itself. Schema changes only happen when you choose to upgrade. To stay on one version, pin the image line to it (`:0.1.0`) instead of `:0`.
+## Following every 0.x release
+
+To get each new 0.x release with a plain `docker compose pull`, opt in to the moving tag in `.env`:
+
+```dotenv
+KEEPS_IMAGE=ghcr.io/aiulian25/keeps:0
+```
+
+The same command can then run different images on different days. Note the version under **Account → Data** before each upgrade, so you know which release to return to.
+
+## Releases
+
+| Version | Image                                                                                                   | Database change |
+| ------- | ------------------------------------------------------------------------------------------------------- | --------------- |
+| 0.4.0   | `ghcr.io/aiulian25/keeps:0.4.0@sha256:fd25cb7de732a0b647854f0331a657955504d9d72486703e1e8a97cdecc21808` | No              |
+| 0.3.0   | `ghcr.io/aiulian25/keeps:0.3.0@sha256:701647bb957181eb0c15875817f7e205638d891490176a3f116f1d0d79b618b7` | No              |
+| 0.2.0   | `ghcr.io/aiulian25/keeps:0.2.0@sha256:1669a6028afe827f808f0fc47b536989cb0a6421491d313dcf6981d6633a02ec` | Yes             |
+| 0.1.1   | `ghcr.io/aiulian25/keeps:0.1.1@sha256:8abfbd79f8f802d0b5f1ad966b4f81b47e59d312f3967b4574af25f77ecead6b` | No              |
+| 0.1.0   | `ghcr.io/aiulian25/keeps:0.1.0@sha256:991758ec3eb673a2cc1db8f9fbdaccb875a98d4889d4da076b2c198f115bc367` | First release   |

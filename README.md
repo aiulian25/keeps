@@ -68,7 +68,7 @@ Behind a reverse proxy you already run (Caddy, nginx, Traefik, Nginx Proxy Manag
    docker compose logs keeps | grep "setup code"
    ```
 
-To upgrade, back up from the app, then run `docker compose pull && docker compose up -d`. See [docs/upgrade.md](docs/upgrade.md).
+The compose file runs one exact release, pinned by version and digest. To upgrade, back up from the app, set `KEEPS_IMAGE` in `.env` to the newer release listed in [docs/upgrade.md](docs/upgrade.md), then run `docker compose pull && docker compose up -d`.
 
 No proxy yet? [`deploy/proxy/`](deploy/proxy) runs Keeps with Caddy and automatic HTTPS, and [`deploy/direct-tls/`](deploy/direct-tls) uses your own certificate files. [docs/install.md](docs/install.md) covers all three, storage and scheduled backups.
 
