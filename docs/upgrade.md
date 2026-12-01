@@ -50,6 +50,7 @@ The same command can then run different images on different days. Note the versi
 
 | Version | Image                                                                                                   | Database change |
 | ------- | ------------------------------------------------------------------------------------------------------- | --------------- |
+| 0.4.1   | `ghcr.io/aiulian25/keeps:0.4.1@sha256:34af5beaf1fd60cd14d6c536ce488e6451fd0dcded8bb101da6c091b87e0c849` | No              |
 | 0.4.0   | `ghcr.io/aiulian25/keeps:0.4.0@sha256:fd25cb7de732a0b647854f0331a657955504d9d72486703e1e8a97cdecc21808` | No              |
 | 0.3.0   | `ghcr.io/aiulian25/keeps:0.3.0@sha256:701647bb957181eb0c15875817f7e205638d891490176a3f116f1d0d79b618b7` | No              |
 | 0.2.0   | `ghcr.io/aiulian25/keeps:0.2.0@sha256:1669a6028afe827f808f0fc47b536989cb0a6421491d313dcf6981d6633a02ec` | Yes             |
