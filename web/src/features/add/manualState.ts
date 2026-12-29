@@ -1,4 +1,9 @@
-import type { ItemInput, PurchaseDate } from "../../api/types";
+import type { Attachment, ItemInput, PurchaseDate } from "../../api/types";
+
+/** Price paid belongs to an item. Only an existing purchase can be joined. */
+export function hasPurchaseId(id: number) {
+  return Number.isSafeInteger(id) && id > 0;
+}
 
 /**
  * What other screens may hand to the manual form through router state.
@@ -9,11 +14,14 @@ export interface ManualItemState {
   url?: string;
   focusInvoice?: boolean;
   purchaseId?: number;
+  purchaseCreatedAt?: string;
   purchaseItemName?: string;
   seller?: string;
   orderReference?: string;
   purchaseDate?: PurchaseDate | null;
   fields?: Partial<ItemInput>;
+  uploads?: Attachment[];
+  mainPhotoToken?: string;
 }
 
 /** Router state for the Add item page (Home passes it). */

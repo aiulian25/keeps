@@ -57,6 +57,10 @@ func (m Manifest) Complete() bool {
 	return len(m.Missing) == 0 && len(m.Damaged) == 0
 }
 
+func (m Manifest) compatible() bool {
+	return m.Format == FormatVersion && m.SchemaVersion <= store.LatestSchemaVersion()
+}
+
 // MissingFile names a referenced file that is not in the archive, in terms
 // the owner recognises: the file name, which copy of it, and its items.
 type MissingFile struct {
@@ -97,6 +101,10 @@ type Sources struct {
 // leaves the data directory: the temporary database snapshot is written
 // beside the live database and removed afterwards.
 func Write(ctx context.Context, sources Sources, destination io.Writer, recipients ...age.Recipient) (Manifest, error) {
+	return newArchiveBudget().write(ctx, sources, destination, store.Now(), recipients...)
+}
+
+func (budget archiveBudget) write(ctx context.Context, sources Sources, destination io.Writer, createdAt string, recipients ...age.Recipient) (Manifest, error) {
 	snapshot, err := os.CreateTemp(sources.TemporaryDir, snapshotPattern)
 	if err != nil {
 		return Manifest{}, err
@@ -109,9 +117,16 @@ func Write(ctx context.Context, sources Sources, destination io.Writer, recipien
 	if err := sources.Store.Snapshot(ctx, snapshotPath); err != nil {
 		return Manifest{}, fmt.Errorf("database snapshot: %w", err)
 	}
+	if err := CheckDatabase(ctx, snapshotPath); err != nil {
+		return Manifest{}, fmt.Errorf("database snapshot failed integrity check: %w", err)
+	}
 	schemaVersion, blobKeys, err := inspectSnapshot(ctx, snapshotPath)
 	if err != nil {
 		return Manifest{}, err
+	}
+	manifest := Manifest{Format: FormatVersion, AppVersion: sources.AppVersion, SchemaVersion: schemaVersion, CreatedAt: createdAt}
+	if !manifest.compatible() {
+		return Manifest{}, ErrIncompatible
 	}
 	originals, err := recordedOriginals(ctx, snapshotPath)
 	if err != nil {
@@ -123,10 +138,9 @@ func Write(ctx context.Context, sources Sources, destination io.Writer, recipien
 		return Manifest{}, err
 	}
 	archive := tar.NewWriter(encrypted)
-	manifest := Manifest{Format: FormatVersion, AppVersion: sources.AppVersion, SchemaVersion: schemaVersion, CreatedAt: store.Now()}
 
 	add := func(archivePath string, filePath string) error {
-		entry, err := addFile(archive, archivePath, filePath)
+		entry, err := budget.addFile(archive, archivePath, filePath)
 		if err != nil {
 			return err
 		}
@@ -171,6 +185,9 @@ func Write(ctx context.Context, sources Sources, destination io.Writer, recipien
 		return Manifest{}, err
 	}
 	header := &tar.Header{Name: manifestPath, Mode: archiveFileMode, Size: int64(len(encodedManifest)), ModTime: time.Now(), Typeflag: tar.TypeReg}
+	if err := budget.consume(header.Name, header.Size); err != nil {
+		return Manifest{}, err
+	}
 	if err := archive.WriteHeader(header); err != nil {
 		return Manifest{}, err
 	}
@@ -183,7 +200,7 @@ func Write(ctx context.Context, sources Sources, destination io.Writer, recipien
 	return manifest, encrypted.Close()
 }
 
-func addFile(archive *tar.Writer, archivePath string, filePath string) (FileEntry, error) {
+func (budget *archiveBudget) addFile(archive *tar.Writer, archivePath string, filePath string) (FileEntry, error) {
 	file, err := os.Open(filePath)
 	if err != nil {
 		return FileEntry{}, err
@@ -191,6 +208,9 @@ func addFile(archive *tar.Writer, archivePath string, filePath string) (FileEntr
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil {
+		return FileEntry{}, err
+	}
+	if err := budget.consume(archivePath, info.Size()); err != nil {
 		return FileEntry{}, err
 	}
 	header := &tar.Header{Name: archivePath, Mode: archiveFileMode, Size: info.Size(), ModTime: info.ModTime(), Typeflag: tar.TypeReg}

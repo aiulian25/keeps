@@ -13,19 +13,20 @@ export type ExportFormat = Parameters<typeof dataApi.prepareExport>[0];
  */
 export function useDataActions() {
   const { refresh } = useSession();
-  const { ensureRecentlyConfirmed } = useReauthenticated();
+  const { ensureRecentlyConfirmed, withReauthentication } =
+    useReauthenticated();
 
   return {
-    exportData: async (format: ExportFormat) => {
+    prepareExport: async (format: ExportFormat) => {
       await ensureRecentlyConfirmed();
-      const prepared = await dataApi.prepareExport(format);
-      startDownload(prepared.downloadUrl);
+      return dataApi.prepareExport(format);
     },
     prepareBackup: async (passphrase: string) => {
       await ensureRecentlyConfirmed();
       return dataApi.prepareBackup(passphrase);
     },
-    download: (prepared: PreparedFile) => startDownload(prepared.downloadUrl),
+    download: (prepared: PreparedFile) =>
+      withReauthentication(() => startDownload(prepared.downloadUrl)),
     restore: async (
       file: File,
       passphrase: string,

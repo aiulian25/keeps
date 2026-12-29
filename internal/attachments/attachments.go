@@ -73,6 +73,7 @@ var (
 
 type Attachment struct {
 	ID         int64  `json:"id"`
+	Token      string `json:"token,omitempty"`
 	Kind       string `json:"kind"`
 	Filename   string `json:"filename"`
 	MediaType  string `json:"mediaType"`
@@ -238,7 +239,7 @@ func (s *Service) Save(ctx context.Context, householdID int64, kind string, file
 		return Attachment{}, err
 	}
 	identifier, _ := result.LastInsertId()
-	return Attachment{ID: identifier, Kind: kind, Filename: filename, MediaType: mediaType, SizeBytes: written.Size, HasPreview: previewKey.Valid, CreatedAt: now}, nil
+	return Attachment{ID: identifier, Token: blob.AttachmentToken(written.Key), Kind: kind, Filename: filename, MediaType: mediaType, SizeBytes: written.Size, HasPreview: previewKey.Valid, CreatedAt: now}, nil
 }
 
 // makePreviews checks dimensions before decoding (so a decompression bomb is
@@ -324,6 +325,7 @@ func (s *Service) load(ctx context.Context, householdID int64, attachmentID int6
 		return storedAttachment{}, httpapi.ErrNotFound
 	}
 	stored.previewKey, stored.thumbnailKey = preview.String, thumbnail.String
+	stored.Token = blob.AttachmentToken(stored.storageKey)
 	stored.HasPreview = preview.Valid
 	return stored, err
 }

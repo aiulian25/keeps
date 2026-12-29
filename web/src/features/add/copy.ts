@@ -25,15 +25,23 @@ export const MANUAL_COPY = {
   title: "Add item manually",
   nameRequired: "Enter a name for the item.",
   waitingForUploads: "Waiting for uploads…",
-  linkKept: (url: string) => `Link: ${url} (kept for reference)`,
+  linkInNotes: (url: string) =>
+    `You can edit or remove this link in Notes. ${url}`,
   notesLinkPrefix: "Link: ",
+  linkTooLong:
+    "The link won't fit in Notes. Shorten the text to make room within 10,000 characters, or continue without the link.",
+  linkFits:
+    "There's room for the link now. Add it to Notes or continue without it.",
+  addLink: "Add link to notes",
+  omitLink: "Continue without link",
   samePurchase: (name: string) => `Same purchase as ${name}.`,
   sharedPurchaseFacts:
-    "The seller, order reference, date and receipts are shared: a change here changes them for both items.",
-  carriedFiles: (count: number) =>
-    count === 1
-      ? "1 file from the link will be attached."
-      : `${count} files from the link will be attached.`,
+    "These items will share the seller, order reference, date and receipts. Changes apply to both items.",
+  purchaseUnavailable:
+    "That purchase is no longer available. You can keep your edits and uploads and save this item separately.",
+  continueWithoutSharing: "Continue without sharing",
+  unverifiedFiles:
+    "Some files from this draft could not be verified. Choose them again.",
   chooseAgain: (count: number) =>
     count === 1
       ? "1 file hadn't finished uploading when the page reloaded. Choose it again."
@@ -70,6 +78,8 @@ export const BUTTON_COPY = {
   backToAdd: "Add item",
   retry: "Try again",
   enterManually: "Enter it manually",
+  linkUnavailable:
+    "Keeps couldn't check the page address. If you enter the item manually, add a public link in Notes.",
   cancel: "Discard these page details",
   expired:
     "These page details were kept for 30 minutes and have expired. Use the button on the product page again.",

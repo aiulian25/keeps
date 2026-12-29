@@ -4,7 +4,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
+
+	"github.com/aiulian25/keeps/internal/config"
 )
 
 // Reconcile deletes blob files and abandoned temporary uploads older than
@@ -18,6 +21,10 @@ func (s *Store) Reconcile(isReferenced func(key string) (bool, error), grace tim
 		return 0, err
 	}
 	for _, entry := range temporaryEntries {
+		// The download worker tracks writers and transfers independently of mtime.
+		if strings.HasPrefix(entry.Name(), config.PreparedDownloadPrefix) {
+			continue
+		}
 		info, infoErr := entry.Info()
 		if infoErr != nil || info.ModTime().After(cutoff) {
 			continue

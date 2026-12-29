@@ -23,6 +23,8 @@ export interface Reference {
 
 export interface Attachment {
   id: number;
+  /** Identity of an upload selected for a draft. */
+  token?: string;
   kind: AttachmentKind;
   filename: string;
   mediaType: string;
@@ -61,6 +63,7 @@ export interface Item {
   pricePaid: Money | null;
   purchaseDate: PurchaseDate | null;
   purchaseId: number;
+  purchaseCreatedAt?: string;
   sharedWith: Reference[];
   room: Reference | null;
   category: Reference | null;
@@ -172,7 +175,9 @@ export interface ItemInput {
   tags: string[];
   collections: string[];
   purchaseId: number;
+  purchaseCreatedAt?: string;
   attachmentIds: number[];
+  attachmentTokens?: string[];
 }
 
 export interface Revision {
@@ -212,6 +217,7 @@ export interface MissingFile {
 /** A backup or export the server finished writing, ready to download once. */
 export interface PreparedFile {
   downloadUrl: string;
+  expiresAt: string;
   filename: string;
   complete: boolean;
   missingFiles: MissingFile[];
@@ -237,6 +243,7 @@ export interface DocumentPage {
 }
 
 export interface PasskeySummary {
+  generation: string;
   id: number;
   name: string;
   createdAt: string;
@@ -257,6 +264,7 @@ export interface Account {
   passkeys: PasskeySummary[];
   csrfToken: string;
   recentlyConfirmed: boolean;
+  totpDisableVerified?: boolean;
 }
 
 /** The running Keeps release, shown only to signed-in people. */
@@ -270,6 +278,7 @@ export interface BootstrapState {
 }
 
 export interface SessionSummary {
+  generation: string;
   id: number;
   userAgent: string;
   createdAt: string;
@@ -288,6 +297,7 @@ export type ImportState =
   "queued" | "running" | "done" | "failed" | "cancelled" | "saved";
 
 export interface ImportCandidate {
+  productNumber?: number;
   name: string;
   description: string;
   brand: string;
@@ -301,6 +311,7 @@ export interface ImportCandidate {
 
 export interface ImportDraft {
   id: string;
+  images?: Attachment[];
   state: ImportState;
   errorCode?: string;
   sourceUrl: string;

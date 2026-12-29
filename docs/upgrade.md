@@ -29,6 +29,10 @@ The compose files run one exact release, pinned by version and digest (`ghcr.io/
 
 Before changing the database layout, Keeps saves a copy in `/data/backups/pre-migration-<version>-<time>.db`.
 
+**Schema 10 changes save retries.** Earlier versions stored keys without enough information to verify the original item. The upgrade preserves existing items and reserves old keys. If a pending save returns `410 idempotency_result_gone`, check your inventory before starting another save. See the [API guide](api.md) for key limits and retention. Rolling back to an earlier schema requires a pre-upgrade backup.
+
+**Schema 11 refreshes seller search.** The upgrade corrects outdated seller names in the search index for active items. It leaves the purchases, item revisions and other search fields unchanged.
+
 ## Rolling back
 
 Keeps refuses to open a database written by a newer version. It will not run an old binary on a newer schema. To go back:

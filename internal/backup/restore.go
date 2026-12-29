@@ -25,6 +25,10 @@ const (
 // Stage decrypts, validates and extracts an archive into a fresh staging
 // directory. Live data is never touched; on any error staging is removed.
 func Stage(ctx context.Context, dataDirectory string, source io.Reader, identity age.Identity) (string, Manifest, error) {
+	return newArchiveBudget().stage(ctx, dataDirectory, source, identity)
+}
+
+func (budget archiveBudget) stage(ctx context.Context, dataDirectory string, source io.Reader, identity age.Identity) (string, Manifest, error) {
 	stagingRoot := filepath.Join(dataDirectory, config.StagingDirectoryName)
 	if err := os.MkdirAll(stagingRoot, stagedDirectoryMode); err != nil {
 		return "", Manifest{}, err
@@ -33,7 +37,7 @@ func Stage(ctx context.Context, dataDirectory string, source io.Reader, identity
 	if err != nil {
 		return "", Manifest{}, err
 	}
-	manifest, err := Read(ctx, source, identity, staging)
+	manifest, err := budget.read(ctx, source, identity, staging, extractEverything)
 	if err == nil {
 		err = CheckDatabase(ctx, filepath.Join(staging, databasePath))
 	}
@@ -107,7 +111,7 @@ var (
 )
 
 // RollbackError means a restore failed and putting the previous data back
-// failed too. The previous data is left in Location for manual recovery.
+// failed too. Components may now be split between the recorded locations.
 type RollbackError struct {
 	Cause    error
 	Rollback error
@@ -115,21 +119,33 @@ type RollbackError struct {
 }
 
 func (e *RollbackError) Error() string {
-	return fmt.Sprintf("%v; putting the previous data back also failed (%v). The previous data is kept in %s", e.Cause, e.Rollback, e.Location)
+	return fmt.Sprintf("%v. Putting the previous data back also failed (%v). Inspect the live data and %s", e.Cause, e.Rollback, e.Location)
 }
 
 func (e *RollbackError) Unwrap() error { return e.Cause }
 
 // Swap replaces the live database, key and files with the staged ones. The
 // previous data is kept in a rollback directory; if any step fails, every
-// completed move is reversed and checked. The database must be closed by the
-// caller.
+// completed move is reversed. A nonempty return path always requires a
+// checked reopen and CompleteRestore, even if the moves were reversed.
+// RollbackError instead requires manual recovery. The caller holds the
+// restore lock and must close the database before calling Swap.
 func Swap(dataDirectory string, staging string) (string, error) {
+	if err := CheckRecovery(dataDirectory); err != nil {
+		return "", err
+	}
 	// A new, private directory for every swap: an earlier rollback kept from
 	// the same second must never be reused, overwritten or removed.
 	rollback, err := os.MkdirTemp(dataDirectory, rollbackPrefix+time.Now().UTC().Format(timestampFormat)+"-")
 	if err != nil {
 		return "", err
+	}
+	if err := beginRecovery(dataDirectory, rollback, staging); err != nil {
+		if pending := CheckRecovery(dataDirectory); pending != nil {
+			return "", errors.Join(err, pending)
+		}
+		os.Remove(rollback)
+		return "", fmt.Errorf("cannot record pending restore: %w", err)
 	}
 	live := func(name string) string { return filepath.Join(dataDirectory, name) }
 	plan := []move{
@@ -145,16 +161,19 @@ func Swap(dataDirectory string, staging string) (string, error) {
 	var done []move
 	for _, step := range plan {
 		err := rename(step.from, step.to)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
+		// Old files can be absent on a fresh volume. Every staged component
+		// is required, or reopening could initialize a blank installation.
+		if errors.Is(err, os.ErrNotExist) && filepath.Dir(step.from) == filepath.Clean(dataDirectory) {
+			if _, sourceErr := os.Lstat(step.from); errors.Is(sourceErr, os.ErrNotExist) {
+				continue
+			}
 		}
 		if err != nil {
 			cause := fmt.Errorf("restore swap failed: %w", err)
 			if undoErr := undo(done); undoErr != nil {
 				return "", &RollbackError{Cause: cause, Rollback: undoErr, Location: rollback}
 			}
-			removeAll(rollback)
-			return "", fmt.Errorf("%w; the previous data was put back", cause)
+			return rollback, cause
 		}
 		done = append(done, step)
 	}
@@ -173,22 +192,39 @@ func undo(done []move) error {
 	return errors.Join(failures...)
 }
 
+// CheckRestoreFiles checks the required components before opening either
+// generation. The ordinary open path can create missing files and directories.
+func CheckRestoreFiles(directory string) error {
+	for _, name := range []string{config.DatabaseFileName, filepath.Join(config.KeyDirectoryName, config.InstanceKeyFileName), config.BlobDirectoryName} {
+		info, err := os.Lstat(filepath.Join(directory, name))
+		if err != nil {
+			return fmt.Errorf("%s is missing from %s: %w", name, directory, err)
+		}
+		if name == config.BlobDirectoryName {
+			if !info.IsDir() {
+				return fmt.Errorf("invalid blob directory in %s", directory)
+			}
+		} else if !info.Mode().IsRegular() || info.Size() == 0 {
+			return fmt.Errorf("invalid %s in %s", name, directory)
+		}
+	}
+	return nil
+}
+
 // Undo moves rollback data back into place after a failed post-swap step.
-// The database and key must be in the rollback directory; the file store,
-// WAL and shared-memory files are optional because a new instance may not
-// have had them. The rollback directory is kept: the caller removes it with
-// DiscardRollback only after the previous data has opened again.
+// Check the entire previous set before removing anything. Only the SQLite
+// sidecars are optional. The caller verifies the result before clearing the
+// recovery record and discarding the rollback directory.
 func Undo(dataDirectory string, rollback string) error {
+	if err := CheckRestoreOwner(dataDirectory, rollback); err != nil {
+		return err
+	}
+	if err := CheckRestoreFiles(rollback); err != nil {
+		return err
+	}
 	var failures []error
-	required := map[string]bool{config.DatabaseFileName: true, config.KeyDirectoryName: true}
 	for _, name := range []string{config.DatabaseFileName, config.KeyDirectoryName, config.BlobDirectoryName} {
 		saved := filepath.Join(rollback, name)
-		if _, err := os.Stat(saved); err != nil {
-			if required[name] {
-				failures = append(failures, fmt.Errorf("%s is missing from %s: %w", name, rollback, err))
-			}
-			continue
-		}
 		live := filepath.Join(dataDirectory, name)
 		if err := removeAll(live); err != nil {
 			failures = append(failures, fmt.Errorf("could not clear %s: %w", name, err))

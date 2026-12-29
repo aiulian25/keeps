@@ -8,7 +8,11 @@ export function formatCosts(summary: CostSummary | undefined) {
   if (!summary) {
     return "";
   }
-  return Object.entries(summary.totals)
+  return formatTotals(summary.totals);
+}
+
+export function formatTotals(totals: CostSummary["totals"]) {
+  return Object.entries(totals)
     .sort(([first], [second]) => first.localeCompare(second))
     .map(([currency, amount]) => formatMoney({ amount, currency }))
     .join(CURRENCY_SEPARATOR);

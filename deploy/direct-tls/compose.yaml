@@ -14,6 +14,8 @@ services:
       - "443:6030"
     environment:
       APP_ORIGIN: ${APP_ORIGIN:?Set APP_ORIGIN in .env}
+      # verify-backup extracts the database into a private directory on local disk.
+      TMPDIR: ${TMPDIR:-/data}
       KEEPS_TLS_CERT_FILE: /certs/fullchain.pem
       KEEPS_TLS_KEY_FILE: /certs/privkey.pem
     volumes:

@@ -14,6 +14,8 @@ services:
       - "127.0.0.1:6030:6030"
     environment:
       APP_ORIGIN: https://${KEEPS_DOMAIN:?Set KEEPS_DOMAIN in .env}
+      # verify-backup extracts the database into a private directory on local disk.
+      TMPDIR: ${TMPDIR:-/data}
     volumes:
       - keeps_data:/data
     tmpfs:

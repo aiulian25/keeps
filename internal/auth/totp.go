@@ -66,11 +66,21 @@ func (s *Service) BeginTOTP(ctx context.Context, principal Principal) (TOTPSetup
 	if err != nil {
 		return TOTPSetup{}, err
 	}
-	_, err = s.store.Database.ExecContext(ctx, `INSERT INTO totp_credentials (user_id, encrypted_secret, enabled, last_used_step, created_at)
-		VALUES (?, ?, 0, 0, ?) ON CONFLICT(user_id) DO UPDATE SET encrypted_secret = excluded.encrypted_secret, last_used_step = 0, created_at = excluded.created_at`,
+	// Confirmation may have committed since the initial enabled check.
+	result, err := s.store.Database.ExecContext(ctx, `INSERT INTO totp_credentials (user_id, encrypted_secret, enabled, last_used_step, created_at)
+		VALUES (?, ?, 0, 0, ?) ON CONFLICT(user_id) DO UPDATE SET
+			encrypted_secret = excluded.encrypted_secret, last_used_step = 0, created_at = excluded.created_at
+		WHERE totp_credentials.enabled = 0`,
 		principal.UserID, sealed, store.Now())
 	if err != nil {
 		return TOTPSetup{}, err
+	}
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return TOTPSetup{}, err
+	}
+	if changed != 1 {
+		return TOTPSetup{}, ErrTOTPAlreadyEnabled
 	}
 
 	image, err := key.Image(totpQRCodePixels, totpQRCodePixels)
@@ -89,11 +99,77 @@ func (s *Service) BeginTOTP(ctx context.Context, principal Principal) (TOTPSetup
 	}, nil
 }
 
+type factorChangeResult struct {
+	token     string
+	csrfToken string
+	expires   time.Time
+	codes     []string
+}
+
+var errFactorStale = errors.New("factor change requires recent confirmation")
+
+// changeFactor rechecks the caller after acquiring the writer lock. Nothing
+// from the callback (including plaintext recovery codes) escapes on failure.
+func (s *Service) changeFactor(ctx context.Context, principal Principal, event string, change func(*sql.Tx, *factorChangeResult) error) (factorChangeResult, error) {
+	var result factorChangeResult
+	err := s.store.Transaction(ctx, func(tx *sql.Tx) error {
+		if err := requireFullSession(ctx, tx, principal); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT coalesce(reauthenticated_at,'') FROM sessions WHERE token_hash = ?`, principal.tokenHash).Scan(&principal.ReauthenticatedAt); err != nil {
+			return err
+		}
+		if !RecentlyReauthenticated(principal) {
+			return errFactorStale
+		}
+		if err := change(tx, &result); err != nil {
+			return err
+		}
+		if err := rotateFactorSession(ctx, tx, principal, &result); err != nil {
+			return err
+		}
+		return audit.Record(ctx, tx, principal.HouseholdID, principal.UserID, event, "")
+	})
+	if err != nil {
+		return factorChangeResult{}, err
+	}
+	return result, nil
+}
+
+// Issue a distinct row before revocation, retaining the caller's absolute
+// expiry and confirmation deadline. Rotation alone is not a new login.
+func rotateFactorSession(ctx context.Context, tx *sql.Tx, principal Principal, result *factorChangeResult) error {
+	token, err := randomToken()
+	if err != nil {
+		return err
+	}
+	csrf, err := randomToken()
+	if err != nil {
+		return err
+	}
+	now := store.Now()
+	var id int64
+	var expires string
+	err = tx.QueryRowContext(ctx, `INSERT INTO sessions
+		(user_id, token_hash, csrf_token, user_agent, created_at, last_seen_at, expires_at, reauthenticated_at)
+		SELECT user_id, ?, ?, user_agent, ?, ?, expires_at, reauthenticated_at FROM sessions
+		WHERE id = ? AND user_id = ? AND token_hash = ? AND awaiting_second_factor = 0
+		RETURNING id, expires_at`, tokenVerifier(token), csrf, now, now, principal.SessionID, principal.UserID, principal.tokenHash).Scan(&id, &expires)
+	if err != nil {
+		return err
+	}
+	result.expires, err = store.ParseTime(expires)
+	if err != nil {
+		return err
+	}
+	result.token, result.csrfToken = token, csrf
+	return revokeSessions(ctx, tx, principal.UserID, id)
+}
+
 // ConfirmTOTP enables the factor and returns freshly generated recovery codes,
 // which are shown once and stored only as verifiers.
-func (s *Service) ConfirmTOTP(ctx context.Context, principal Principal, code string) ([]string, error) {
-	var codes []string
-	err := s.store.Transaction(ctx, func(transaction *sql.Tx) error {
+func (s *Service) ConfirmTOTP(ctx context.Context, principal Principal, code string) (factorChangeResult, error) {
+	return s.changeFactor(ctx, principal, audit.TOTPEnabled, func(transaction *sql.Tx, result *factorChangeResult) error {
 		var enabled bool
 		err := transaction.QueryRowContext(ctx, `SELECT enabled FROM totp_credentials WHERE user_id = ?`, principal.UserID).Scan(&enabled)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -115,51 +191,83 @@ func (s *Service) ConfirmTOTP(ctx context.Context, principal Principal, code str
 		if _, err := transaction.ExecContext(ctx, `UPDATE totp_credentials SET enabled = 1 WHERE user_id = ?`, principal.UserID); err != nil {
 			return err
 		}
-		codes, err = replaceRecoveryCodes(ctx, transaction, principal.UserID)
+		result.codes, err = replaceRecoveryCodes(ctx, transaction, principal.UserID)
+		return err
+	})
+}
+
+// A lost-device login or ordinary renewal using the final recovery code
+// must leave a way to remove the authenticator without replaying that code.
+func recordDisableProof(ctx context.Context, tx *sql.Tx, userID int64, tokenHash []byte, onlyIfLast bool) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO totp_disable_proofs(token_hash,user_id,verified_at)
+		SELECT token_hash, user_id, reauthenticated_at FROM sessions
+		WHERE token_hash = ? AND user_id = ? AND awaiting_second_factor = 0
+			AND (? = 0 OR NOT EXISTS (SELECT 1 FROM recovery_codes WHERE user_id = ? AND used_at IS NULL))
+		ON CONFLICT(token_hash) DO UPDATE SET verified_at = excluded.verified_at, user_id = excluded.user_id`,
+		tokenHash, userID, onlyIfLast, userID)
+	return err
+}
+
+func (s *Service) DisableTOTP(ctx context.Context, principal Principal, code, recoveryCode string) (factorChangeResult, error) {
+	subject := codeSubjectPrefix + userSubject(principal.Username)
+	if err := s.checkRateLimit(ctx, subject); err != nil {
+		return factorChangeResult{}, err
+	}
+	result, err := s.changeFactor(ctx, principal, audit.TOTPDisabled, func(transaction *sql.Tx, _ *factorChangeResult) error {
+		var proven bool
+		err := transaction.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM sessions s JOIN totp_disable_proofs p
+			ON p.token_hash = s.token_hash AND p.user_id = s.user_id AND p.verified_at = s.reauthenticated_at
+			WHERE s.token_hash = ?)`, principal.tokenHash).Scan(&proven)
 		if err != nil {
 			return err
 		}
-		if err := revokeSessions(ctx, transaction, principal.UserID, principal.SessionID); err != nil {
-			return err
+		if code != "" && recoveryCode != "" {
+			return ErrInvalidCode
 		}
-		return audit.Record(ctx, transaction, principal.HouseholdID, principal.UserID, audit.TOTPEnabled, "")
-	})
-	return codes, err
-}
-
-func (s *Service) DisableTOTP(ctx context.Context, principal Principal) error {
-	return s.store.Transaction(ctx, func(transaction *sql.Tx) error {
-		if _, err := transaction.ExecContext(ctx, `DELETE FROM totp_credentials WHERE user_id = ?`, principal.UserID); err != nil {
-			return err
+		if !proven || code != "" || recoveryCode != "" {
+			accepted, _, err := s.verifySecondFactor(ctx, transaction, principal.UserID, code, recoveryCode)
+			if err != nil {
+				return err
+			}
+			if !accepted {
+				return ErrInvalidCode
+			}
 		}
-		if _, err := transaction.ExecContext(ctx, `DELETE FROM recovery_codes WHERE user_id = ?`, principal.UserID); err != nil {
-			return err
-		}
-		if err := revokeSessions(ctx, transaction, principal.UserID, principal.SessionID); err != nil {
-			return err
-		}
-		return audit.Record(ctx, transaction, principal.HouseholdID, principal.UserID, audit.TOTPDisabled, "")
-	})
-}
-
-func (s *Service) RegenerateRecoveryCodes(ctx context.Context, principal Principal) ([]string, error) {
-	var codes []string
-	err := s.store.Transaction(ctx, func(transaction *sql.Tx) error {
-		var enabled bool
-		err := transaction.QueryRowContext(ctx, `SELECT enabled FROM totp_credentials WHERE user_id = ?`, principal.UserID).Scan(&enabled)
-		if errors.Is(err, sql.ErrNoRows) || !enabled {
+		var removed int64
+		err = transaction.QueryRowContext(ctx, `DELETE FROM totp_credentials WHERE user_id = ? AND enabled = 1 RETURNING user_id`, principal.UserID).Scan(&removed)
+		if errors.Is(err, sql.ErrNoRows) {
 			return ErrTOTPNotEnabled
 		}
 		if err != nil {
 			return err
 		}
-		codes, err = replaceRecoveryCodes(ctx, transaction, principal.UserID)
+		if _, err := transaction.ExecContext(ctx, `DELETE FROM recovery_codes WHERE user_id = ?`, principal.UserID); err != nil {
+			return err
+		}
+		return clearFailures(ctx, transaction, subject)
+	})
+	if errors.Is(err, ErrInvalidCode) {
+		err = s.failedAttempt(ctx, err, subject)
+	}
+	return result, err
+}
+
+func (s *Service) RegenerateRecoveryCodes(ctx context.Context, principal Principal) (factorChangeResult, error) {
+	return s.changeFactor(ctx, principal, audit.RecoveryCodesReset, func(transaction *sql.Tx, result *factorChangeResult) error {
+		var enabled bool
+		err := transaction.QueryRowContext(ctx, `SELECT enabled FROM totp_credentials WHERE user_id = ?`, principal.UserID).Scan(&enabled)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrTOTPNotEnabled
+		}
 		if err != nil {
 			return err
 		}
-		return audit.Record(ctx, transaction, principal.HouseholdID, principal.UserID, audit.RecoveryCodesReset, "")
+		if !enabled {
+			return ErrTOTPNotEnabled
+		}
+		result.codes, err = replaceRecoveryCodes(ctx, transaction, principal.UserID)
+		return err
 	})
-	return codes, err
 }
 
 // verifyTOTP accepts a code within the allowed clock skew and rejects any
@@ -231,17 +339,22 @@ func consumeRecoveryCode(ctx context.Context, transaction *sql.Tx, userID int64,
 	if err != nil {
 		return false, err
 	}
-	changed, _ := result.RowsAffected()
+	changed, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
 	if changed != 1 {
 		return false, nil
 	}
 	var householdID int64
-	transaction.QueryRowContext(ctx, `SELECT household_id FROM users WHERE id = ?`, userID).Scan(&householdID)
+	if err := transaction.QueryRowContext(ctx, `SELECT household_id FROM users WHERE id = ?`, userID).Scan(&householdID); err != nil {
+		return false, err
+	}
 	return true, audit.Record(ctx, transaction, householdID, userID, audit.RecoveryCodeUsed, "")
 }
 
-func (s *Service) remainingRecoveryCodes(ctx context.Context, userID int64) int {
+func (s *Service) remainingRecoveryCodes(ctx context.Context, userID int64) (int, error) {
 	var count int
-	s.store.Database.QueryRowContext(ctx, `SELECT count(*) FROM recovery_codes WHERE user_id = ? AND used_at IS NULL`, userID).Scan(&count)
-	return count
+	err := s.store.Database.QueryRowContext(ctx, `SELECT count(*) FROM recovery_codes WHERE user_id = ? AND used_at IS NULL`, userID).Scan(&count)
+	return count, err
 }

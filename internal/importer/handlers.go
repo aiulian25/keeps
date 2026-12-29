@@ -9,8 +9,6 @@ import (
 	"github.com/aiulian25/keeps/internal/items"
 )
 
-const idempotencyHeader = "Idempotency-Key"
-
 func (s *Service) Routes(mux *http.ServeMux, protect func(http.Handler) http.Handler) {
 	handle := func(pattern string, handler httpapi.Handler) {
 		mux.Handle(pattern, protect(handler))
@@ -67,7 +65,7 @@ func (s *Service) Routes(mux *http.ServeMux, protect func(http.Handler) http.Han
 			return err
 		}
 		principal := auth.PrincipalFromRequest(request)
-		item, err := s.Save(request.Context(), principal.HouseholdID, principal.UserID, request.PathValue("id"), body.Candidate, body.Item, request.Header.Get(idempotencyHeader))
+		item, err := s.Save(request.Context(), principal.HouseholdID, principal.UserID, request.PathValue("id"), body.Candidate, body.Item, request.Header.Get(items.IdempotencyHeader))
 		if err != nil {
 			return err
 		}

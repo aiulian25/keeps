@@ -96,10 +96,12 @@ export const AUTHENTICATOR_COPY = {
   turnOff: "Turn off",
   turnOffTitle: "Turn off the authenticator?",
   turnOffText:
-    "You'll sign in with just your password (or a passkey). Your recovery codes stop working too.",
+    "You'll sign in with just your password (or a passkey). Your recovery codes stop working and other sessions end.",
   turnedOff: "Authenticator turned off",
+  refreshFailed:
+    "The authenticator is off. We couldn’t refresh your account details.",
   setupTitle: "Set up an authenticator",
-  scan: "Scan this code with your authenticator app, or type the key below.",
+  scan: "Scan this code with your authenticator app, or type the key below. Verifying signs you out of other sessions.",
   qrAlt: "QR code for your authenticator app",
   manualKey: "Key",
   copyKey: "Copy key",
@@ -117,11 +119,14 @@ export const RECOVERY_COPY = {
   newCodes: "New codes",
   newCodesTitle: "Get new recovery codes?",
   newCodesText:
-    "Your current codes stop working as soon as the new ones are made.",
+    "Making new codes invalidates your current codes and signs you out of other sessions.",
   makeCodes: "Make new codes",
   dialogTitle: "Save your recovery codes",
   dialogText:
     "Each code works once if you lose your authenticator. They won't be shown again.",
+  refreshFailed:
+    "Your new codes are ready. We couldn't refresh your account details. Retrying won't change your codes.",
+  retryRefresh: "Retry refresh",
   listLabel: "Recovery codes",
   download: "Download",
   copy: "Copy",

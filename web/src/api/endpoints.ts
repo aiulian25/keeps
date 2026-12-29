@@ -20,6 +20,7 @@ import type {
   Preset,
   PresetInput,
   Part,
+  PasskeySummary,
   PartInput,
   PreparedFile,
   Reference,
@@ -87,6 +88,7 @@ export const accountApi = {
     }>,
   ) => request<Account>("PATCH", "/account", { body }),
   reauthenticate: (body: {
+    forTotpDisable?: boolean;
     password: string;
     code?: string;
     recoveryCode?: string;
@@ -99,27 +101,39 @@ export const accountApi = {
   }) => request<undefined>("POST", "/account/password", { body }),
   sessions: () => request<SessionSummary[]>("GET", "/sessions"),
   about: () => request<About>("GET", "/about"),
-  revokeSession: (id: number) =>
-    request<undefined>("DELETE", `/sessions/${id}`),
+  revokeSession: ({ id, generation }: SessionSummary) =>
+    request<undefined>("DELETE", `/sessions/${id}`, { revision: generation }),
   revokeOthers: () => request<undefined>("POST", "/sessions/revoke-others"),
   totpBegin: () => request<TotpSetup>("POST", "/account/totp"),
-  totpConfirm: (code: string) =>
+  totpConfirm: (code: string, onSessionRotation: (token: string) => void) =>
     request<{ recoveryCodes: string[] }>("POST", "/account/totp/confirm", {
       body: { code },
+      onSessionRotation,
     }),
-  totpDisable: () => request<undefined>("DELETE", "/account/totp"),
-  recoveryCodes: () =>
-    request<{ recoveryCodes: string[] }>("POST", "/account/recovery-codes"),
+  totpDisable: (
+    body: { code?: string; recoveryCode?: string },
+    onSessionRotation: (token: string) => void,
+  ) =>
+    request<undefined>("DELETE", "/account/totp", { body, onSessionRotation }),
+  recoveryCodes: (onSessionRotation: (token: string) => void) =>
+    request<{ recoveryCodes: string[] }>("POST", "/account/recovery-codes", {
+      onSessionRotation,
+    }),
   passkeyBegin: () => request<CeremonyStart>("POST", "/account/passkeys/begin"),
   passkeyFinish: (body: {
     challengeId: string;
     name: string;
     credential: unknown;
   }) => request<Account>("POST", "/account/passkeys/finish", { body }),
-  passkeyRename: (id: number, name: string) =>
-    request<Account>("PATCH", `/account/passkeys/${id}`, { body: { name } }),
-  passkeyRemove: (id: number) =>
-    request<Account>("DELETE", `/account/passkeys/${id}`),
+  passkeyRename: ({ id, generation }: PasskeySummary, name: string) =>
+    request<Account>("PATCH", `/account/passkeys/${id}`, {
+      body: { name },
+      revision: generation,
+    }),
+  passkeyRemove: ({ id, generation }: PasskeySummary) =>
+    request<Account>("DELETE", `/account/passkeys/${id}`, {
+      revision: generation,
+    }),
 };
 
 export interface ItemQuery {
@@ -152,6 +166,8 @@ function queryString(query: ItemQuery) {
 }
 
 export const itemsApi = {
+  totals: (signal: AbortSignal) =>
+    request<Record<string, string>>("GET", "/items/totals", { signal }),
   roomCosts: () => request<RoomCosts>("GET", "/items/room-costs"),
   list: (query: ItemQuery, signal?: AbortSignal) =>
     request<ItemPage>("GET", `/items${queryString(query)}`, { signal }),
@@ -216,6 +232,8 @@ export const presetsApi = {
 };
 
 export const attachmentsApi = {
+  metadata: (id: number, signal?: AbortSignal) =>
+    request<Attachment>("GET", `/attachments/${id}/metadata`, { signal }),
   bookmarks: (id: number) =>
     request<Bookmark[]>("GET", `/attachments/${id}/bookmarks`),
   addBookmark: (id: number, bookmark: Omit<Bookmark, "id">) =>

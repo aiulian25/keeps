@@ -8,6 +8,7 @@ import { Button } from "../../components/Button";
 import { FormError } from "../../components/form/Field";
 import { PageHeader } from "../../components/shell/PageHeader";
 import { useToast } from "../../components/Toast";
+import { COMMON } from "../../constants/copy";
 import { ROUTES } from "../../constants/routes";
 import { ConfirmDialog } from "../account/ConfirmDialog";
 import { errorMessage } from "../account/errors";
@@ -70,8 +71,16 @@ function DeletedRow({ item, restoring, onRestore, onPurge }: DeletedRowProps) {
 
 /** UX-17: restore deleted items, or delete them for good after confirming. */
 export function RecentlyDeletedPage() {
-  const { items, loadError, hasMore, loadMore, restore, purge } =
-    useDeletedItems();
+  const {
+    items,
+    loading,
+    loadError,
+    hasMore,
+    loadMore,
+    retry,
+    restore,
+    purge,
+  } = useDeletedItems();
   const { notify } = useToast();
   const navigate = useNavigate();
   const [restoringId, setRestoringId] = useState<number | null>(null);
@@ -103,12 +112,13 @@ export function RecentlyDeletedPage() {
         backLabel={TRASH_COPY.backLabel}
       />
       <FormError message={loadError} />
-      {items === null && !loadError && <LoadingLine />}
-      {items?.length === 0 && (
+      {loadError && <Button onClick={retry}>{COMMON.retry}</Button>}
+      {loading && !hasMore && <LoadingLine />}
+      {!loading && !loadError && items?.length === 0 && (
         <p className={styles.empty}>{TRASH_COPY.empty}</p>
       )}
       {items && items.length > 0 && (
-        <ul className={styles.list}>
+        <ul className={styles.list} aria-busy={loading}>
           {items.map((item) => (
             <DeletedRow
               key={item.id}
@@ -120,9 +130,11 @@ export function RecentlyDeletedPage() {
           ))}
         </ul>
       )}
-      {hasMore && (
+      {hasMore && !loadError && (
         <div>
-          <Button onClick={loadMore}>{TRASH_COPY.showMore}</Button>
+          <Button busy={loading} onClick={loadMore}>
+            {TRASH_COPY.showMore}
+          </Button>
         </div>
       )}
       <ConfirmDialog

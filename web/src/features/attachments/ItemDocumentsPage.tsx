@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useState, type FormEvent } from "react";
+import { useId, useState, type FormEvent } from "react";
 import { FileText, ImagePlus, ReceiptText } from "lucide-react";
 import { Link, useParams } from "react-router";
 import { attachmentsApi, itemsApi } from "../../api/endpoints";
@@ -13,10 +13,12 @@ import { COMMON } from "../../constants/copy";
 import { ROUTES } from "../../constants/routes";
 import { UPLOAD_COPY } from "./copy";
 import { DOCUMENTS_COPY } from "./documentsCopy";
-import { DropZone } from "./DropZone";
+import { DropZone, FileRefreshNotice } from "./DropZone";
 import { FileRow } from "./FileRow";
 import { errorMessage, useItem } from "./useDocuments";
-import { useUploads } from "./useUploads";
+import { useLinkedUploads } from "./useLinkedUploads";
+import { RetainedItem } from "../trash/retained";
+import { RestoreNotice } from "../trash/RestoreNotice";
 import styles from "./Documents.module.css";
 
 /** Panel 10: an item's invoices, manuals and photos, plus its notes. */
@@ -53,7 +55,14 @@ export function ItemDocumentsPage() {
       </div>
     );
   }
-  return <ItemDocuments item={item} reload={reload} />;
+  return (
+    <RetainedItem.Provider
+      value={Boolean(item.deletedAt)}
+      key={`${item.id}:${Boolean(item.deletedAt)}`}
+    >
+      <ItemDocuments item={item} reload={reload} />
+    </RetainedItem.Provider>
+  );
 }
 
 function ItemDocuments({
@@ -61,8 +70,9 @@ function ItemDocuments({
   reload,
 }: {
   item: Item;
-  reload: () => Promise<void>;
+  reload: () => Promise<Item | null>;
 }) {
+  const readOnly = Boolean(item.deletedAt);
   const { notify } = useToast();
   const [actionError, setActionError] = useState("");
   const [renaming, setRenaming] = useState<Attachment | null>(null);
@@ -70,38 +80,8 @@ function ItemDocuments({
     null,
   );
 
-  // A failed list refresh must not look like a failed link: the file is
-  // already on the item, so only the refresh is reported.
-  const link = useCallback(
-    (attachmentIds: number[]) =>
-      itemsApi
-        .linkAttachments(item.id, attachmentIds)
-        .then(() =>
-          reload().catch(() => setActionError(UPLOAD_COPY.refreshFailed)),
-        ),
-    [item.id, reload],
-  );
-  const onUploaded = useCallback(
-    (attachment: Attachment) => link([attachment.id]),
-    [link],
-  );
-  const uploads = useUploads(onUploaded);
-  const { remove: removeUpload } = uploads;
-
-  // Once a new file shows in the lists, its upload entry is no longer needed.
-  useEffect(() => {
-    const attachedIds = new Set(
-      [...item.photos, ...item.documents].map((attachment) => attachment.id),
-    );
-    uploads.uploads
-      .filter(
-        (upload) =>
-          upload.status === "done" &&
-          upload.attachment &&
-          attachedIds.has(upload.attachment.id),
-      )
-      .forEach((upload) => removeUpload(upload.key));
-  }, [item, uploads.uploads, removeUpload]);
+  const uploads = useLinkedUploads(item, reload);
+  const { link } = uploads;
 
   const remove = async (attachment: Attachment) => {
     setConfirmingRemoval(null);
@@ -112,7 +92,7 @@ function ItemDocuments({
       const undo = {
         label: COMMON.undo,
         onAction: () =>
-          link([attachment.id]).catch((caught: unknown) =>
+          link(attachment).catch((caught: unknown) =>
             setActionError(errorMessage(caught)),
           ),
       };
@@ -161,16 +141,26 @@ function ItemDocuments({
           </>
         }
       />
+      {readOnly && <RestoreNotice id={item.id} reload={reload} />}
       <FormError message={actionError} />
 
-      {item.documents.length === 0 && (
+      {uploads.stale && (
+        <FileRefreshNotice
+          refreshing={uploads.refreshing}
+          refresh={uploads.refresh}
+        />
+      )}
+      {!uploads.stale && item.documents.length === 0 && (
         <p className="muted">{DOCUMENTS_COPY.noDocuments}</p>
       )}
       {item.documents.length > 0 && (
         <ul className={styles.list}>
           {item.documents.map((attachment) => (
             <li key={attachment.id}>
-              <FileRow attachment={attachment} actions={menuFor(attachment)} />
+              <FileRow
+                attachment={attachment}
+                actions={!readOnly && menuFor(attachment)}
+              />
             </li>
           ))}
         </ul>
@@ -184,7 +174,7 @@ function ItemDocuments({
               <li key={attachment.id}>
                 <FileRow
                   attachment={attachment}
-                  actions={menuFor(attachment)}
+                  actions={!readOnly && menuFor(attachment)}
                 />
               </li>
             ))}
@@ -192,51 +182,55 @@ function ItemDocuments({
         </section>
       )}
 
-      <section className={styles.section}>
-        <h2>{DOCUMENTS_COPY.addMore}</h2>
-        <div className={styles.tiles}>
-          <DropZone
-            kind="photo"
-            variant="tile"
-            title={UPLOAD_COPY.uploadPhotos}
-            formats={UPLOAD_COPY.photoFormats}
-            icon={<ImagePlus aria-hidden="true" />}
-            uploads={uploads.uploads}
-            onFiles={uploads.add}
-            onRetry={uploads.retry}
-            onRemove={uploads.remove}
-          />
-          <DropZone
-            kind="invoice"
-            variant="tile"
-            title={UPLOAD_COPY.uploadReceipt}
-            formats={UPLOAD_COPY.receiptHint}
-            icon={<ReceiptText aria-hidden="true" />}
-            uploads={uploads.uploads}
-            onFiles={uploads.add}
-            onRetry={uploads.retry}
-            onRemove={uploads.remove}
-          />
-          <DropZone
-            kind="document"
-            variant="tile"
-            title={UPLOAD_COPY.uploadOtherDocument}
-            formats={UPLOAD_COPY.documentFormats}
-            icon={<FileText aria-hidden="true" />}
-            uploads={uploads.uploads}
-            onFiles={uploads.add}
-            onRetry={uploads.retry}
-            onRemove={uploads.remove}
-          />
-        </div>
-      </section>
+      {!readOnly && (
+        <section className={styles.section}>
+          <h2>{DOCUMENTS_COPY.addMore}</h2>
+          <div className={styles.tiles}>
+            <DropZone
+              kind="photo"
+              variant="tile"
+              title={UPLOAD_COPY.uploadPhotos}
+              formats={UPLOAD_COPY.photoFormats}
+              icon={<ImagePlus aria-hidden="true" />}
+              uploads={uploads.uploads}
+              onFiles={uploads.add}
+              onRetry={uploads.retry}
+              onRemove={uploads.remove}
+            />
+            <DropZone
+              kind="invoice"
+              variant="tile"
+              title={UPLOAD_COPY.uploadReceipt}
+              formats={UPLOAD_COPY.receiptHint}
+              icon={<ReceiptText aria-hidden="true" />}
+              uploads={uploads.uploads}
+              onFiles={uploads.add}
+              onRetry={uploads.retry}
+              onRemove={uploads.remove}
+            />
+            <DropZone
+              kind="document"
+              variant="tile"
+              title={UPLOAD_COPY.uploadOtherDocument}
+              formats={UPLOAD_COPY.documentFormats}
+              icon={<FileText aria-hidden="true" />}
+              uploads={uploads.uploads}
+              onFiles={uploads.add}
+              onRetry={uploads.retry}
+              onRemove={uploads.remove}
+            />
+          </div>
+        </section>
+      )}
 
       <section className={styles.section}>
         <div className={styles.sectionHead}>
           <h2>{DOCUMENTS_COPY.notes}</h2>
-          <Link to={ROUTES.item(item.id)} className={styles.textLink}>
-            {DOCUMENTS_COPY.editNotes}
-          </Link>
+          {!readOnly && (
+            <Link to={ROUTES.item(item.id)} className={styles.textLink}>
+              {DOCUMENTS_COPY.editNotes}
+            </Link>
+          )}
         </div>
         <Card className={styles.notes}>
           {item.notes && <p>{item.notes}</p>}

@@ -10,6 +10,7 @@ import {
 } from "../../components/form/Field";
 import { AuthLayout } from "../../components/shell/AppShell";
 import { BrandIcon } from "../../components/shell/BrandMark";
+import { ERRORS } from "../../constants/copy";
 import { ROUTES } from "../../constants/routes";
 import { useSession } from "../../session/SessionContext";
 import { SESSION_COPY } from "./copy";
@@ -36,11 +37,13 @@ export function RecoverPage() {
       navigate(ROUTES.account("security"), { replace: true });
     } catch (caught) {
       const failure = caught instanceof ApiError ? caught : null;
-      setErrors(failure?.fields ?? {});
+      const fields = failure?.fields ?? {};
+      setErrors(fields);
+      // Only suppress the summary when an input displays the error.
       setMessage(
-        failure && Object.keys(failure.fields).length === 0
-          ? failure.message
-          : "",
+        fields.code || fields.newPassword
+          ? ""
+          : failure?.message || ERRORS.generic,
       );
     } finally {
       setBusy(false);

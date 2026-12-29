@@ -65,6 +65,8 @@ export const DETAIL_COPY = {
   loadFailed: "Couldn't load this item.",
   itemActions: "Item actions",
   addFromPurchase: "Add another item from this purchase",
+  purchaseHint:
+    "To group items from one purchase, add a seller, order reference, purchase date or receipt first.",
   history: "History",
   moveToTrash: "Move to trash",
   edit: "Edit",
@@ -89,6 +91,11 @@ export const DETAIL_COPY = {
   photoNumber: (position: number, total: number) =>
     `Photo ${position} of ${total}`,
   photosLabel: "Photos",
+  fieldSources: "Current field sources",
+  fieldManual: "Entered manually",
+  fieldImported: (host?: string) =>
+    host ? `Imported from ${host}` : "Imported",
+  historyFailed: "Couldn't load history.",
   historyEmpty: "No changes recorded yet.",
   historyLoading: "Loading history…",
   historyCreated: "Item added",

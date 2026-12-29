@@ -14,7 +14,7 @@ import (
 func instance(t *testing.T) (string, string) {
 	t.Helper()
 	data := t.TempDir()
-	staging := filepath.Join(t.TempDir(), "staging")
+	staging := filepath.Join(data, "restore-staging", "restore-test")
 	for root, generation := range map[string]string{data: "old", staging: "new"} {
 		for _, name := range []string{"keeps.db", "keys/instance.key", "blobs/aa/aa00"} {
 			path := filepath.Join(root, name)
@@ -32,6 +32,14 @@ func content(t *testing.T, path string) string {
 		return "missing"
 	}
 	return string(read)
+}
+
+// SetRenameForTest lets the external restart test interrupt the real move
+// sequence without adding a fault-injection switch to the application.
+func SetRenameForTest(t *testing.T, replacement func(string, string) error) {
+	original := rename
+	rename = replacement
+	t.Cleanup(func() { rename = original })
 }
 
 // failRename makes the rename numbered failAt (counting from 1) fail, and
@@ -60,16 +68,19 @@ func rollbackDirectories(data string) []string {
 func TestSwapFailureWithWorkingUndoPutsPreviousDataBack(t *testing.T) {
 	data, staging := instance(t)
 	failRename(t, 7, false)
-	_, err := Swap(data, staging)
+	rollback, err := Swap(data, staging)
 	var rollbackFailed *RollbackError
-	if err == nil || errors.As(err, &rollbackFailed) || !strings.Contains(err.Error(), "put back") {
-		t.Fatalf("expected a clean rollback, got %v", err)
+	if err == nil || errors.As(err, &rollbackFailed) || rollback == "" || CheckRecovery(data) == nil {
+		t.Fatalf("expected reversed moves awaiting a checked reopen, got %v", err)
 	}
 	if content(t, filepath.Join(data, "keeps.db")) != "old" || content(t, filepath.Join(data, "keys/instance.key")) != "old" {
 		t.Fatal("previous data is not back in place")
 	}
-	if len(rollbackDirectories(data)) != 0 {
-		t.Fatal("an empty rollback directory was left behind")
+	if err := CompleteRestore(data, rollback); err != nil {
+		t.Fatal(err)
+	}
+	if err := DiscardRollback(rollback); err != nil || len(rollbackDirectories(data)) != 0 {
+		t.Fatalf("rollback directory cleanup: %v", err)
 	}
 }
 
@@ -83,6 +94,53 @@ func TestSwapFailureWithFailingUndoIsReportedAndKeepsTheCopy(t *testing.T) {
 	}
 	if content(t, filepath.Join(rollbackFailed.Location, "keeps.db")) != "old" {
 		t.Fatal("the remaining copy of the previous data was not kept where the error says")
+	}
+}
+
+func TestRecoveryRecordCannotBeOverwrittenOrClearedByAnotherRestore(t *testing.T) {
+	data, staging := instance(t)
+	earlier := seedEarlierRollbacks(t, data)
+	rollback, err := Swap(data, staging)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := CompleteRestore(data, earlier[0]); err == nil {
+		t.Fatal("an earlier generation cleared the recovery record")
+	}
+	if _, err := Swap(data, staging); err == nil {
+		t.Fatal("another swap replaced an unconfirmed restore")
+	}
+	if err := CheckRestoreOwner(data, rollback); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(rollback, "blobs"), filepath.Join(rollback, "unavailable")); err != nil {
+		t.Fatal(err)
+	}
+	if err := Undo(data, rollback); err == nil || !strings.Contains(err.Error(), "blobs") {
+		t.Fatalf("accepted a rollback with no file store: %v", err)
+	}
+	if CheckRecovery(data) == nil || content(t, filepath.Join(data, "keeps.db")) != "new" || content(t, filepath.Join(rollback, "keeps.db")) != "old" {
+		t.Fatal("a partial rollback mixed generations or lost the pending record")
+	}
+	assertEarlierRollbacksIntact(t, earlier)
+}
+
+func TestInvalidRecoveryRecordBlocksMoves(t *testing.T) {
+	for _, record := range []string{"", "{", `{"rollback":"rollback-1","staging":"../elsewhere"}`} {
+		data, staging := instance(t)
+		path := filepath.Join(data, RecoveryFileName)
+		if err := os.WriteFile(path, []byte(record), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := CheckRecovery(data); err == nil || !strings.Contains(err.Error(), "cannot read recovery record") {
+			t.Fatalf("unexpected diagnostic: %v", err)
+		}
+		if _, err := Swap(data, staging); err == nil || content(t, path) != record || len(rollbackDirectories(data)) != 0 {
+			t.Fatal("a damaged recovery record allowed a swap")
+		}
+		if content(t, filepath.Join(data, "keeps.db")) != "old" || content(t, filepath.Join(staging, "keeps.db")) != "new" {
+			t.Fatal("inventory changed with an unreadable record")
+		}
 	}
 }
 
@@ -104,6 +162,9 @@ func TestUndoChecksEveryStepAndKeepsTheRollbackUntilDiscarded(t *testing.T) {
 	}
 	if _, err := os.Stat(rollback); err != nil {
 		t.Fatal("undo removed the rollback directory before the caller confirmed the data")
+	}
+	if err := CompleteRestore(data, rollback); err != nil {
+		t.Fatal(err)
 	}
 	if err := DiscardRollback(rollback); err != nil || len(rollbackDirectories(data)) != 0 {
 		t.Fatalf("discard: %v", err)

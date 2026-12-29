@@ -1,5 +1,6 @@
 import { useRef, useState, type DragEvent, type ReactNode } from "react";
 import { RotateCcw, Star, X } from "lucide-react";
+import { Button } from "../../components/Button";
 import { attachmentUrl } from "../../api/client";
 import type { AttachmentKind } from "../../api/types";
 import {
@@ -21,12 +22,16 @@ interface DropZoneProps {
   onRemove: (key: string) => void;
   variant?: "dashed" | "tile";
   multiple?: boolean;
-  mainPhotoId?: number | null;
-  onMakeMain?: (attachmentId: number) => void;
+  mainPhotoToken?: string;
+  onMakeMain?: (token: string) => void;
 }
 
 function needsRetry(upload: Upload) {
-  return upload.status === "failed" || upload.status === "linkFailed";
+  return (
+    upload.status === "failed" ||
+    upload.status === "linkFailed" ||
+    upload.status === "checkFailed"
+  );
 }
 
 /** Click or drop to upload; the native file input keeps it keyboard-operable. */
@@ -41,7 +46,7 @@ export function DropZone({
   onRemove,
   variant = "dashed",
   multiple = true,
-  mainPhotoId = null,
+  mainPhotoToken,
   onMakeMain,
 }: DropZoneProps) {
   const input = useRef<HTMLInputElement>(null);
@@ -56,9 +61,11 @@ export function DropZone({
     }
   };
   const mine = uploads.filter((upload) => upload.kind === kind);
-  const finishedPhotos = mine.filter((upload) => upload.attachment);
+  const finishedPhotos = mine.filter(
+    (upload) => upload.status === "done" && upload.attachment,
+  );
   const canChooseMain = onMakeMain !== undefined && finishedPhotos.length > 1;
-  const chooseMain = (attachmentId: number) => () => onMakeMain?.(attachmentId);
+  const chooseMain = (token: string) => () => onMakeMain?.(token);
   return (
     <div className={styles.wrap}>
       <label
@@ -96,14 +103,30 @@ export function DropZone({
         <ul className={styles.list}>
           {mine.map((upload) => (
             <li key={upload.key} data-status={upload.status}>
-              {upload.attachment?.hasPreview && (
+              {upload.status === "done" && upload.attachment?.hasPreview && (
                 <img
                   className={styles.uploadThumbnail}
-                  src={attachmentUrl(upload.attachment.id, "thumbnail")}
+                  src={attachmentUrl(
+                    upload.attachment.id,
+                    "thumbnail",
+                    upload.attachment.token,
+                  )}
                   alt=""
                 />
               )}
-              <span className={styles.name}>{upload.file.name}</span>
+              <span className={styles.file}>
+                <span className={styles.name}>{upload.file.name}</span>
+                {upload.error && (
+                  <span className={styles.error} role="alert">
+                    {upload.error}
+                  </span>
+                )}
+              </span>
+              {upload.status === "checking" && (
+                <span className={styles.hint} role="status">
+                  {UPLOAD_COPY.checking}
+                </span>
+              )}
               {upload.status === "uploading" && (
                 <progress
                   max={1}
@@ -116,24 +139,23 @@ export function DropZone({
                   {UPLOAD_COPY.linking}
                 </span>
               )}
-              {needsRetry(upload) && (
-                <span className={styles.error}>{upload.error}</span>
-              )}
-              {canChooseMain && upload.attachment && (
-                <button
-                  type="button"
-                  className={styles.mainChoice}
-                  aria-pressed={upload.attachment.id === mainPhotoId}
-                  aria-label={
-                    upload.attachment.id === mainPhotoId
-                      ? MAIN_PHOTO_COPY.isMain(upload.file.name)
-                      : MAIN_PHOTO_COPY.makeMain(upload.file.name)
-                  }
-                  onClick={chooseMain(upload.attachment.id)}
-                >
-                  <Star aria-hidden="true" />
-                </button>
-              )}
+              {canChooseMain &&
+                upload.status === "done" &&
+                upload.attachment?.token && (
+                  <button
+                    type="button"
+                    className={styles.mainChoice}
+                    aria-pressed={upload.attachment.token === mainPhotoToken}
+                    aria-label={
+                      upload.attachment.token === mainPhotoToken
+                        ? MAIN_PHOTO_COPY.isMain(upload.file.name)
+                        : MAIN_PHOTO_COPY.makeMain(upload.file.name)
+                    }
+                    onClick={chooseMain(upload.attachment.token)}
+                  >
+                    <Star aria-hidden="true" />
+                  </button>
+                )}
               {needsRetry(upload) && (
                 <button
                   type="button"
@@ -143,21 +165,45 @@ export function DropZone({
                   <RotateCcw aria-hidden="true" />
                 </button>
               )}
-              <button
-                type="button"
-                aria-label={
-                  upload.status === "uploading"
-                    ? UPLOAD_COPY.cancelUpload(upload.file.name)
-                    : UPLOAD_COPY.removeFile(upload.file.name)
-                }
-                onClick={() => onRemove(upload.key)}
-              >
-                <X aria-hidden="true" />
-              </button>
+              {upload.status === "linked" && (
+                <span role="status" className={styles.hint}>
+                  {UPLOAD_COPY.linked}
+                </span>
+              )}
+              {upload.status !== "linking" && upload.status !== "linked" && (
+                <button
+                  type="button"
+                  aria-label={
+                    upload.status === "uploading"
+                      ? UPLOAD_COPY.cancelUpload(upload.file.name)
+                      : UPLOAD_COPY.removeFile(upload.file.name)
+                  }
+                  onClick={() => onRemove(upload.key)}
+                >
+                  <X aria-hidden="true" />
+                </button>
+              )}
             </li>
           ))}
         </ul>
       )}
+    </div>
+  );
+}
+
+export function FileRefreshNotice({
+  refreshing,
+  refresh,
+}: {
+  refreshing: boolean;
+  refresh: () => void;
+}) {
+  return (
+    <div role="alert">
+      <p>{UPLOAD_COPY.refreshFailed}</p>
+      <Button compact disabled={refreshing} onClick={refresh}>
+        {UPLOAD_COPY.refreshFiles}
+      </Button>
     </div>
   );
 }

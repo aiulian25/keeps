@@ -9,10 +9,9 @@ import {
   type ReactNode,
 } from "react";
 import {
-  ApiError,
+  isUnauthenticated,
   setCsrfToken,
   SESSION_EXPIRED_EVENT,
-  STATUS_UNAUTHORIZED,
 } from "../api/client";
 import { accountApi, sessionApi } from "../api/endpoints";
 import type { Account, BootstrapState, Theme } from "../api/types";
@@ -51,8 +50,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     setStatus(next);
   }, []);
 
-  // A failed request only says something about the session when the server
-  // answered 401. Otherwise a signed-in view stays as it is (with its forms),
+  // Only an explicit unauthenticated response ends the session. Otherwise
+  // a signed-in view stays as it is (with its forms),
   // and a first load shows "unavailable" with Retry instead of loading forever.
   const connectionFailed = useCallback(
     (error: unknown) => {
@@ -82,9 +81,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       setSessionExpired(false);
       changeStatus("signed-in");
     } catch (error) {
-      const signedOut =
-        error instanceof ApiError && error.status === STATUS_UNAUTHORIZED;
-      if (!signedOut) {
+      if (!isUnauthenticated(error)) {
         connectionFailed(error);
       }
       setAccount(null);
@@ -118,9 +115,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     try {
       await sessionApi.signOut();
     } catch (error) {
-      const alreadyEnded =
-        error instanceof ApiError && error.status === STATUS_UNAUTHORIZED;
-      if (!alreadyEnded) {
+      if (!isUnauthenticated(error)) {
         throw error;
       }
     }

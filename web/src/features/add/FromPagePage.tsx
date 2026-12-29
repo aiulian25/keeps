@@ -10,8 +10,9 @@ import { PageHeader } from "../../components/shell/PageHeader";
 import { ROUTES } from "../../constants/routes";
 import { decodeSnapshot } from "./bookmarklet";
 import { BUTTON_COPY, CAPTURE_STORAGE_KEY } from "./copy";
-import type { ManualItemState } from "./manualState";
+import type { AddItemState, ManualItemState } from "./manualState";
 import { clearDraft, readCapture, writeCapture } from "./sessionDraft";
+import { unverifiedLink } from "./sourceReference";
 import styles from "./Add.module.css";
 
 function asSnapshot(value: unknown): PageSnapshot | null {
@@ -77,7 +78,9 @@ export function FromPagePage() {
       .startFromPage(snapshot)
       .then((draft) => {
         clearDraft(CAPTURE_STORAGE_KEY);
-        navigate(ROUTES.addImport(draft.id), { replace: true });
+        // The first status read can fail. Carry only the approved URL.
+        const state: AddItemState = { url: draft.sourceUrl };
+        navigate(ROUTES.addImport(draft.id), { replace: true, state });
       })
       .catch((caught: unknown) =>
         setError(
@@ -96,10 +99,13 @@ export function FromPagePage() {
     start();
   }, [start]);
 
+  const fallbackUrl = snapshot
+    ? unverifiedLink(snapshot.url, "capture")
+    : undefined;
   const enterManually = () => {
     clearDraft(CAPTURE_STORAGE_KEY);
     const state: ManualItemState = snapshot
-      ? { url: snapshot.url, fields: { name: snapshot.title } }
+      ? { url: fallbackUrl, fields: { name: snapshot.title } }
       : {};
     navigate(ROUTES.addManual, { state });
   };
@@ -115,6 +121,9 @@ export function FromPagePage() {
     <div className="stack">
       <PageHeader title={BUTTON_COPY.title} backTo={ROUTES.add} />
       <FormError message={error} />
+      {snapshot && !fallbackUrl && (
+        <p className="muted small">{BUTTON_COPY.linkUnavailable}</p>
+      )}
       <div className={styles.actions}>
         {snapshot && (
           <Button variant="primary" busy={busy} onClick={start}>

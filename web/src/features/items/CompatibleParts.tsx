@@ -8,6 +8,7 @@ import { FormError, TextArea, TextField } from "../../components/form/Field";
 import { COMMON } from "../../constants/copy";
 import { fieldErrors, formErrorMessage } from "../account/errors";
 import { PARTS_COPY } from "./copy";
+import { useRetainedItem } from "../trash/retained";
 import styles from "./ItemDetail.module.css";
 
 const emptyPart: PartInput = {
@@ -101,6 +102,7 @@ export function CompatibleParts({
   parts,
   onChanged,
 }: CompatiblePartsProps) {
+  const readOnly = useRetainedItem();
   const [editing, setEditing] = useState<number | "new" | null>(null);
   const [removeError, setRemoveError] = useState("");
   const close = () => setEditing(null);
@@ -164,18 +166,22 @@ export function CompatibleParts({
                       </a>
                     )}
                   </div>
-                  <IconButton
-                    label={PARTS_COPY.edit(part.name)}
-                    onClick={() => setEditing(part.id)}
-                  >
-                    <Pencil aria-hidden="true" />
-                  </IconButton>
-                  <IconButton
-                    label={PARTS_COPY.remove(part.name)}
-                    onClick={() => remove(part)}
-                  >
-                    <Trash2 aria-hidden="true" />
-                  </IconButton>
+                  {!readOnly && (
+                    <IconButton
+                      label={PARTS_COPY.edit(part.name)}
+                      onClick={() => setEditing(part.id)}
+                    >
+                      <Pencil aria-hidden="true" />
+                    </IconButton>
+                  )}
+                  {!readOnly && (
+                    <IconButton
+                      label={PARTS_COPY.remove(part.name)}
+                      onClick={() => remove(part)}
+                    >
+                      <Trash2 aria-hidden="true" />
+                    </IconButton>
+                  )}
                 </li>
               ),
             )}
@@ -184,15 +190,17 @@ export function CompatibleParts({
         {editing === "new" ? (
           <PartForm initial={emptyPart} onSave={save} onCancel={close} />
         ) : (
-          <div>
-            <Button
-              compact
-              icon={<Plus aria-hidden="true" />}
-              onClick={() => setEditing("new")}
-            >
-              {PARTS_COPY.add}
-            </Button>
-          </div>
+          !readOnly && (
+            <div>
+              <Button
+                compact
+                icon={<Plus aria-hidden="true" />}
+                onClick={() => setEditing("new")}
+              >
+                {PARTS_COPY.add}
+              </Button>
+            </div>
+          )
         )}
       </div>
     </Disclosure>

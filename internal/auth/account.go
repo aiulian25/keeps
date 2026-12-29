@@ -33,6 +33,7 @@ type Account struct {
 	Theme                  string           `json:"theme"`
 	HouseholdName          string           `json:"householdName"`
 	Currency               string           `json:"currency"`
+	TOTPDisableVerified    bool             `json:"totpDisableVerified"`
 	TOTPEnabled            bool             `json:"totpEnabled"`
 	RecoveryCodesRemaining int              `json:"recoveryCodesRemaining"`
 	PasskeysAvailable      bool             `json:"passkeysAvailable"`
@@ -43,13 +44,18 @@ type Account struct {
 
 func (s *Service) LoadAccount(ctx context.Context, principal Principal) (Account, error) {
 	account := Account{CSRFToken: principal.CSRFToken, PasskeysAvailable: s.PasskeysAvailable(), RecentlyConfirmed: RecentlyReauthenticated(principal)}
-	err := s.store.Database.QueryRowContext(ctx, `SELECT u.username, u.display_name, u.theme, h.name, h.currency, coalesce(t.enabled, 0)
-		FROM users u JOIN households h ON h.id = u.household_id LEFT JOIN totp_credentials t ON t.user_id = u.id WHERE u.id = ?`, principal.UserID).
-		Scan(&account.Username, &account.DisplayName, &account.Theme, &account.HouseholdName, &account.Currency, &account.TOTPEnabled)
+	err := s.store.Database.QueryRowContext(ctx, `SELECT u.username, u.display_name, u.theme, h.name, h.currency, coalesce(t.enabled, 0),
+		EXISTS (SELECT 1 FROM totp_disable_proofs WHERE token_hash = ? AND user_id = u.id AND verified_at = ?)
+		FROM users u JOIN households h ON h.id = u.household_id LEFT JOIN totp_credentials t ON t.user_id = u.id WHERE u.id = ?`, principal.tokenHash, principal.ReauthenticatedAt, principal.UserID).
+		Scan(&account.Username, &account.DisplayName, &account.Theme, &account.HouseholdName, &account.Currency, &account.TOTPEnabled, &account.TOTPDisableVerified)
 	if err != nil {
 		return Account{}, err
 	}
-	account.RecoveryCodesRemaining = s.remainingRecoveryCodes(ctx, principal.UserID)
+	account.TOTPDisableVerified = account.TOTPDisableVerified && account.RecentlyConfirmed
+	account.RecoveryCodesRemaining, err = s.remainingRecoveryCodes(ctx, principal.UserID)
+	if err != nil {
+		return Account{}, err
+	}
 	account.Passkeys, err = s.ListPasskeys(ctx, principal.UserID)
 	return account, err
 }
@@ -139,36 +145,43 @@ func ValidateUsername(username string) (string, error) {
 
 // ChangePassword requires the current password (and second factor when
 // enrolled), signs out every other session and rotates the current one.
-func (s *Service) ChangePassword(ctx context.Context, writer http.ResponseWriter, principal Principal, current string, next string, code string, recoveryCode string, userAgent string) error {
+func (s *Service) ChangePassword(ctx context.Context, principal Principal, current string, next string, code string, recoveryCode string, userAgent string) (SignInResult, error) {
 	if err := ValidateNewPassword(next); err != nil {
-		return err
+		return SignInResult{}, err
 	}
-	subjects := []string{userSubject(principal.Username)}
-	if err := s.checkRateLimit(ctx, subjects...); err != nil {
-		return err
-	}
-	if err := s.confirmIdentity(ctx, principal.UserID, current, code, recoveryCode); err != nil {
-		if errors.Is(err, ErrInvalidCredentials) || errors.Is(err, ErrInvalidCode) {
-			s.recordFailure(ctx, subjects...)
-		}
-		return err
+	verified, err := s.verifyCurrentPassword(ctx, principal, current)
+	if err != nil {
+		return SignInResult{}, err
 	}
 	hash, err := s.HashPassword(ctx, next)
 	if err != nil {
-		return err
+		return SignInResult{}, err
 	}
-	return s.store.Transaction(ctx, func(transaction *sql.Tx) error {
-		if _, err := transaction.ExecContext(ctx, `UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?`, hash, store.Now(), principal.UserID); err != nil {
-			return err
-		}
-		if err := revokeSessions(ctx, transaction, principal.UserID, 0); err != nil {
-			return err
-		}
-		token, expires, err := s.createSession(ctx, transaction, principal.UserID, false, userAgent)
+	var result SignInResult
+	err = s.commitIdentity(ctx, principal, verified, code, recoveryCode, func(tx *sql.Tx) error {
+		updated, err := tx.ExecContext(ctx, `UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ? AND password_hash = ?`, hash, store.Now(), principal.UserID, verified.PasswordHash)
 		if err != nil {
 			return err
 		}
-		s.setSessionCookie(writer, token, expires)
-		return audit.Record(ctx, transaction, principal.HouseholdID, principal.UserID, audit.PasswordChanged, "")
+		count, err := updated.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if count != 1 {
+			return ErrInvalidCredentials
+		}
+		if err := revokeSessions(ctx, tx, principal.UserID, 0); err != nil {
+			return err
+		}
+		token, expires, err := s.createSession(ctx, tx, principal.UserID, false, userAgent)
+		if err != nil {
+			return err
+		}
+		result = SignInResult{Token: token, Expires: expires}
+		return audit.Record(ctx, tx, principal.HouseholdID, principal.UserID, audit.PasswordChanged, "")
 	})
+	if err != nil {
+		return SignInResult{}, err
+	}
+	return result, nil
 }

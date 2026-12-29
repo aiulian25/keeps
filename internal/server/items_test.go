@@ -355,6 +355,7 @@ func TestRoomDescriptionAndPhoto(t *testing.T) {
 	}
 
 	roomID := int64(rooms[0]["id"].(float64))
+	open := client.createItem(map[string]any{"name": "Kettle", "room": "Kitchen"})
 	if result := client.do(http.MethodPatch, fmt.Sprintf("/api/v1/groups/rooms/%d", roomID), map[string]any{"photoId": 0}); result.Status != http.StatusOK {
 		t.Fatalf("remove photo: %s", result.Body)
 	}
@@ -370,7 +371,13 @@ func TestRoomDescriptionAndPhoto(t *testing.T) {
 		t.Fatalf("unknown photo accepted: %s", result.Body)
 	}
 
-	client.do(http.MethodPatch, fmt.Sprintf("/api/v1/groups/rooms/%d", roomID), map[string]any{"photoId": photoBody.ID})
+	details := map[string]any{"name": " Kitchen ", "description": "Downstairs", "photoId": photoBody.ID}
+	if result := client.do(http.MethodPatch, fmt.Sprintf("/api/v1/groups/rooms/%d", roomID), details); result.Status != http.StatusOK {
+		t.Fatalf("update room details: %d %s", result.Status, result.Body)
+	}
+	if result := client.put(fmt.Sprintf("/api/v1/items/%d", open.ID), open.Revision, map[string]any{"name": "Kettle", "room": "Kitchen", "notes": "Still current"}); result.Status != http.StatusOK {
+		t.Fatalf("room details invalidated the item form: %d %s", result.Status, result.Body)
+	}
 	server.application.Store.Database.Exec(`UPDATE attachments SET created_at = '2000-01-01T00:00:00Z'`)
 	server.application.Items.PurgeAbandonedAttachments(context.Background())
 	var remaining int
@@ -423,6 +430,13 @@ func TestRoomCostsAreExactAndPerCurrency(t *testing.T) {
 	client.createItem(map[string]any{"name": "Charger", "pricePaid": map[string]string{"amount": "9.50", "currency": "GBP"}})
 	trashed := client.createItem(map[string]any{"name": "Broken TV", "room": "Bedroom", "pricePaid": map[string]string{"amount": "500", "currency": "GBP"}})
 	client.do(http.MethodDelete, fmt.Sprintf("/api/v1/items/%d", trashed.ID), nil)
+
+	var home map[string]string
+	result := client.do(http.MethodGet, "/api/v1/items/totals", nil)
+	result.json(t, &home)
+	if result.Status != http.StatusOK || len(home) != 2 || home["GBP"] != "114.49" || home["EUR"] != "80.00" {
+		t.Fatalf("whole home: %d %v", result.Status, home)
+	}
 
 	var costs struct {
 		Rooms map[string]struct {

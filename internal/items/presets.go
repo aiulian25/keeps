@@ -38,12 +38,12 @@ var (
 )
 
 func validatePreset(input Preset) (Preset, error) {
+	fields := map[string]string{}
 	preset := Preset{
-		Name: clean(input.Name), Room: clean(input.Room), Category: clean(input.Category),
-		Tags: uniqueNames(input.Tags), Collections: uniqueNames(input.Collections),
+		Name: clean(input.Name), Room: groupName("room", input.Room, fields), Category: groupName("category", input.Category, fields),
+		Tags: groupNames("tags", input.Tags, fields), Collections: groupNames("collections", input.Collections, fields),
 		Condition: clean(input.Condition), Notes: strings.TrimRight(input.Notes, " \n\t"),
 	}
-	fields := map[string]string{}
 	if preset.Name == "" || tooLong(preset.Name, config.ItemShortTextMaximum) {
 		fields["name"] = "Give the preset a name, up to 200 characters."
 	}
@@ -52,9 +52,6 @@ func validatePreset(input Preset) (Preset, error) {
 	}
 	if tooLong(preset.Notes, config.ItemTextMaximumLength) {
 		fields["notes"] = "This is too long."
-	}
-	if len(preset.Tags) > maximumGroupNames || len(preset.Collections) > maximumGroupNames {
-		fields["tags"] = "Too many tags or collections."
 	}
 	empty := preset.Room == "" && preset.Category == "" && len(preset.Tags) == 0 && len(preset.Collections) == 0 && preset.Condition == "" && preset.Notes == ""
 	if empty {

@@ -79,6 +79,8 @@ export const VIEW_COPY = {
 } as const;
 
 export const COST_COPY = {
+  wholeHome: "Whole home",
+  unavailable: "Whole home total unavailable",
   allRooms: "All rooms",
   notInRoom: "Not in a room",
   noPrices: "No prices yet",

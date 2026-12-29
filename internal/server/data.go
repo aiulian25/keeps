@@ -2,11 +2,11 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
-	"mime/multipart"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -41,7 +41,7 @@ const (
 )
 
 var (
-	errRecoveryNeeded    = httpapi.NewError(http.StatusServiceUnavailable, "recovery_needed", "A restore failed and Keeps couldn't confirm that your previous data is back, so it has stopped to keep both copies safe. Nothing will be changed. Follow \"A restore went wrong\" in docs/recovery.md.")
+	errRecoveryNeeded    = httpapi.NewError(http.StatusServiceUnavailable, "recovery_needed", "Keeps couldn't confirm the restore outcome. Access is blocked until recovery. Check the server logs and follow \"A restore went wrong\" in docs/recovery.md.")
 	errRestoreRolledBack = httpapi.NewError(http.StatusInternalServerError, "restore_rolled_back", "Keeps couldn't finish restoring this backup, so your previous data was put back and checked. Nothing was changed. Try again; if it keeps failing, check the server logs.")
 	errMaintenance       = httpapi.NewError(http.StatusServiceUnavailable, "maintenance", "Keeps is restoring a backup. Try again in a minute.")
 	errWeakPassphrase    = httpapi.FieldError("passphrase", "passphrase_too_short", "Use a passphrase of at least 8 characters. Keep it somewhere safe: the backup can't be opened without it.")
@@ -49,7 +49,10 @@ var (
 	errRestoreDamaged    = httpapi.NewError(http.StatusBadRequest, "backup_damaged", "This backup file is damaged or incomplete. Nothing was changed.")
 	errRestoreIncompat   = httpapi.NewError(http.StatusBadRequest, "backup_incompatible", "This backup was made by a newer version of Keeps. Upgrade Keeps first. Nothing was changed.")
 	errRestoreUnsafe     = httpapi.NewError(http.StatusBadRequest, "backup_unsafe", "This file isn't a Keeps backup. Nothing was changed.")
-	errRestoreConcurrent = httpapi.NewError(http.StatusConflict, "restore_busy", "Another restore is in progress.")
+	errBackupTooLarge    = httpapi.NewError(http.StatusRequestEntityTooLarge, "backup_too_large", "This backup exceeds the archive limits for file size, file count, manifest size or total size. See Backups in docs/install.md.")
+	errBackupInvalidKey  = httpapi.NewError(http.StatusInternalServerError, "backup_invalid_key", "The instance key has the wrong length. No backup was created. Check the key on the server.")
+	errUploadTooLarge    = httpapi.NewError(http.StatusRequestEntityTooLarge, "restore_upload_too_large", "The encrypted upload exceeds the browser size limit. Use the stopped-server restore in docs/recovery.md.")
+	errRestoreConcurrent = httpapi.NewError(http.StatusConflict, "restore_busy", "Another restore or command is using the data volume. Try again when it finishes.")
 	errRestoreNoSpace    = httpapi.NewError(http.StatusInsufficientStorage, "not_enough_space", "There isn't enough free space on the server to unpack this backup. Free some space and try again. Nothing was changed.")
 	errInvalidFormat     = httpapi.FieldError("format", "invalid_format", "Choose CSV or full archive.")
 )
@@ -82,6 +85,7 @@ func (r *deadlineReader) Close() error { return r.reader.Close() }
 // preparedFile tells the browser where to fetch a finished backup or export,
 // and whether every referenced photo and document made it in.
 type preparedFile struct {
+	ExpiresAt    time.Time            `json:"expiresAt"`
 	DownloadURL  string               `json:"downloadUrl"`
 	Filename     string               `json:"filename"`
 	Complete     bool                 `json:"complete"`
@@ -139,6 +143,7 @@ func (a *Application) dataRoutes(mux *http.ServeMux) {
 	handle("POST /api/v1/backups", a.handleBackup)
 	handle("POST /api/v1/exports", a.handleExport)
 	handle("POST /api/v1/restore", a.handleRestore)
+	handle("GET /api/v1/downloads/{id}/status", a.handleDownloadStatus)
 	handle("GET /api/v1/downloads/{id}", a.handleDownload)
 }
 
@@ -181,10 +186,16 @@ func (a *Application) handleBackup(writer http.ResponseWriter, request *http.Req
 	principal := auth.PrincipalFromRequest(request)
 	filename := downloadName(backupFilePrefix, backupFileExtension)
 	var manifest backup.Manifest
-	downloadURL, err := a.downloads.prepare(a.temporaryDirectory(), principal.UserID, filename, "application/octet-stream", func(destination io.Writer) error {
+	downloadURL, expiresAt, err := a.downloads.prepare(a.temporaryDirectory(), principal.UserID, filename, "application/octet-stream", func(destination io.Writer) error {
 		a.blobLock.RLock()
 		defer a.blobLock.RUnlock()
 		written, writeErr := backup.Write(request.Context(), a.backupSources(), destination, recipient)
+		switch {
+		case errors.Is(writeErr, backup.ErrArchiveTooLarge):
+			return errBackupTooLarge
+		case errors.Is(writeErr, backup.ErrInvalidKey):
+			return errBackupInvalidKey
+		}
 		manifest = written
 		return writeErr
 	})
@@ -195,7 +206,7 @@ func (a *Application) handleBackup(writer http.ResponseWriter, request *http.Req
 		slog.Warn("backup is incomplete", "missing", len(manifest.Missing))
 	}
 	audit.Record(request.Context(), a.Store.Database, principal.HouseholdID, principal.UserID, audit.BackupCreated, "browser")
-	httpapi.WriteJSON(writer, http.StatusOK, preparedFile{DownloadURL: downloadURL, Filename: filename, Complete: manifest.Complete(), MissingFiles: missingOrEmpty(manifest.MissingFiles)})
+	httpapi.WriteJSON(writer, http.StatusOK, preparedFile{ExpiresAt: expiresAt, DownloadURL: downloadURL, Filename: filename, Complete: manifest.Complete(), MissingFiles: missingOrEmpty(manifest.MissingFiles)})
 	return nil
 }
 
@@ -234,7 +245,7 @@ func (a *Application) handleExport(writer http.ResponseWriter, request *http.Req
 	default:
 		return errInvalidFormat
 	}
-	downloadURL, err := a.downloads.prepare(a.temporaryDirectory(), principal.UserID, filename, contentType, func(destination io.Writer) error {
+	downloadURL, expiresAt, err := a.downloads.prepare(a.temporaryDirectory(), principal.UserID, filename, contentType, func(destination io.Writer) error {
 		err := write(destination)
 		if errors.Is(err, exporter.ErrFileDamaged) {
 			return httpapi.NewError(http.StatusConflict, "export_file_damaged", fmt.Sprintf("A file in storage no longer matches what was uploaded, so the archive can't be trusted: %s. Nothing was downloaded. Restore that file from an older backup, or upload it again.", strings.TrimPrefix(err.Error(), exporter.ErrFileDamaged.Error()+": ")))
@@ -248,7 +259,7 @@ func (a *Application) handleExport(writer http.ResponseWriter, request *http.Req
 		return err
 	}
 	audit.Record(request.Context(), a.Store.Database, principal.HouseholdID, principal.UserID, audit.ExportCreated, input.Format)
-	httpapi.WriteJSON(writer, http.StatusOK, preparedFile{DownloadURL: downloadURL, Filename: filename, Complete: true, MissingFiles: []backup.MissingFile{}})
+	httpapi.WriteJSON(writer, http.StatusOK, preparedFile{ExpiresAt: expiresAt, DownloadURL: downloadURL, Filename: filename, Complete: true, MissingFiles: []backup.MissingFile{}})
 	return nil
 }
 
@@ -266,12 +277,8 @@ func (a *Application) handleRestore(writer http.ResponseWriter, request *http.Re
 	controller := http.NewResponseController(writer)
 	stopAt := time.Now().Add(config.RestoreUploadMaximumDuration)
 	controller.SetWriteDeadline(stopAt.Add(config.WriteTimeout))
-	request.Body = http.MaxBytesReader(writer, &deadlineReader{reader: request.Body, controller: controller, stopAt: stopAt}, config.RestoreUploadMaximum)
-	reader, err := request.MultipartReader()
-	if err != nil {
-		return httpapi.NewError(http.StatusBadRequest, "no_file", "Choose a backup file.")
-	}
-	fields, uploadPath, err := a.receiveRestoreUpload(reader)
+	request.Body = &deadlineReader{reader: request.Body, controller: controller, stopAt: stopAt}
+	fields, uploadPath, err := a.receiveRestoreUpload(writer, request, config.RestoreUploadMaximum)
 	if uploadPath != "" {
 		defer os.Remove(uploadPath)
 	}
@@ -297,8 +304,11 @@ func (a *Application) handleRestore(writer http.ResponseWriter, request *http.Re
 	}
 
 	if err := a.swapIn(request.Context(), staging); err != nil {
-		os.RemoveAll(staging)
 		if errors.Is(err, errRecoveryNeeded) {
+			return err
+		}
+		os.RemoveAll(staging)
+		if errors.Is(err, errRestoreConcurrent) {
 			return err
 		}
 		slog.Error("restore was rolled back", "error", err)
@@ -309,9 +319,25 @@ func (a *Application) handleRestore(writer http.ResponseWriter, request *http.Re
 	return nil
 }
 
-// receiveRestoreUpload reads the small fields that come before the file
-// (passphrase, acceptIncomplete), then saves the file to private staging.
-func (a *Application) receiveRestoreUpload(reader *multipart.Reader) (map[string]string, string, error) {
+func restoreUploadError(err error) error {
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		return errUploadTooLarge
+	}
+	return httpapi.NewError(http.StatusBadRequest, "upload_interrupted", "The upload was interrupted. Nothing was changed. Try again.")
+}
+
+// The upload limit covers the whole multipart body, independently of the
+// unencrypted file sizes checked later by backup.Stage.
+func (a *Application) receiveRestoreUpload(writer http.ResponseWriter, request *http.Request, limit int64) (map[string]string, string, error) {
+	if request.ContentLength > limit {
+		return nil, "", errUploadTooLarge
+	}
+	request.Body = http.MaxBytesReader(writer, request.Body, limit)
+	reader, err := request.MultipartReader()
+	if err != nil {
+		return nil, "", httpapi.NewError(http.StatusBadRequest, "no_file", "Choose a backup file.")
+	}
 	fields := map[string]string{}
 	for {
 		part, err := reader.NextPart()
@@ -319,10 +345,13 @@ func (a *Application) receiveRestoreUpload(reader *multipart.Reader) (map[string
 			return nil, "", httpapi.NewError(http.StatusBadRequest, "no_file", "Choose a backup file.")
 		}
 		if err != nil {
-			return nil, "", httpapi.NewError(http.StatusBadRequest, "upload_interrupted", "The upload was interrupted. Nothing was changed. Try again.")
+			return nil, "", restoreUploadError(err)
 		}
 		if part.FormName() == passphraseField || part.FormName() == acceptIncompleteField {
-			value, _ := io.ReadAll(io.LimitReader(part, config.MaxJSONBodyBytes))
+			value, err := io.ReadAll(io.LimitReader(part, config.MaxJSONBodyBytes))
+			if err != nil {
+				return nil, "", restoreUploadError(err)
+			}
 			fields[part.FormName()] = string(value)
 			continue
 		}
@@ -340,8 +369,13 @@ func (a *Application) receiveRestoreUpload(reader *multipart.Reader) (map[string
 		}
 		_, copyErr := io.Copy(file, part)
 		file.Close()
+		// A multipart reader can finish the file before the final boundary
+		// or swallow a read-ahead error. Enforce the cap for chunked bodies too.
+		if copyErr == nil && request.ContentLength < 0 {
+			_, copyErr = io.Copy(io.Discard, request.Body)
+		}
 		if copyErr != nil {
-			return nil, uploadPath, httpapi.NewError(http.StatusBadRequest, "upload_interrupted", "The upload was interrupted. Nothing was changed. Try again.")
+			return nil, uploadPath, restoreUploadError(copyErr)
 		}
 		return fields, uploadPath, nil
 	}
@@ -353,7 +387,9 @@ func translateRestoreError(err error) error {
 		return errRestoreSecret
 	case errors.Is(err, backup.ErrIncompatible):
 		return errRestoreIncompat
-	case errors.Is(err, backup.ErrUnsafeEntry), errors.Is(err, backup.ErrArchiveTooLarge):
+	case errors.Is(err, backup.ErrArchiveTooLarge):
+		return errBackupTooLarge
+	case errors.Is(err, backup.ErrUnsafeEntry):
 		return errRestoreUnsafe
 	case errors.Is(err, backup.ErrDamaged):
 		return errRestoreDamaged
@@ -377,7 +413,7 @@ func maintenanceContext(request context.Context) (context.Context, context.Cance
 // other requests, swaps the staged data in, reopens the database and reloads
 // the key. Any failure after the swap puts the previous data back and checks
 // that it opens again. If that cannot be confirmed, Keeps stays unavailable
-// and keeps every copy, instead of serving data in an unknown state.
+// and preserves the locations needed to recover the surviving components.
 func (a *Application) swapIn(ctx context.Context, staging string) error {
 	a.gate.maintenance.Store(true)
 	defer a.gate.maintenance.Store(false)
@@ -394,46 +430,73 @@ func (a *Application) swapIn(ctx context.Context, staging string) error {
 		return err
 	}
 
-	a.Store.Database.Close()
-	rollback, err := swapData(a.Configuration.DataDirectory, staging)
+	data := a.Configuration.DataDirectory
+	release, err := AcquireRestoreLock(data)
 	if err != nil {
-		var rollbackFailed *backup.RollbackError
-		if errors.As(err, &rollbackFailed) {
-			return a.needRecovery(err)
-		}
-		if reopenErr := a.reopenCurrent(ctx); reopenErr != nil {
-			return a.needRecovery(fmt.Errorf("%w; the previous data could not be opened again: %v", err, reopenErr))
+		if pending := backup.CheckRecovery(data); pending != nil {
+			return a.needRecovery(pending)
 		}
 		a.resumeBackground()
-		return err
+		return errRestoreConcurrent
+	}
+	defer release()
+	if err := a.Store.Database.Close(); err != nil {
+		return a.needRecovery(err)
+	}
+	rollback, err := swapData(data, staging)
+	if err != nil {
+		var rollbackFailed *backup.RollbackError
+		if errors.As(err, &rollbackFailed) || (rollback == "" && backup.CheckRecovery(data) != nil) {
+			return a.needRecovery(err)
+		}
+		return a.checkRollback(ctx, rollback, err)
 	}
 	finishing, cancel := maintenanceContext(ctx)
 	err = a.afterSwap(finishing)
 	cancel()
 	if err == nil {
+		if err := backup.CompleteRestore(data, rollback); err != nil {
+			return a.needRecovery(err)
+		}
+		a.downloads.discardReady()
 		slog.Info("restore completed", "rollback", rollback)
 		a.resumeBackground()
 		return nil
 	}
 	slog.Error("restore failed after swap; restoring previous data", "error", err)
-	a.Store.Database.Close()
-	if undoErr := backup.Undo(a.Configuration.DataDirectory, rollback); undoErr != nil {
+	if closeErr := a.Store.Database.Close(); closeErr != nil {
+		return a.needRecovery(errors.Join(err, closeErr))
+	}
+	if undoErr := backup.Undo(data, rollback); undoErr != nil {
 		return a.needRecovery(&backup.RollbackError{Cause: err, Rollback: undoErr, Location: rollback})
 	}
+	return a.checkRollback(ctx, rollback, err)
+}
+
+func (a *Application) checkRollback(ctx context.Context, rollback string, cause error) error {
 	if reopenErr := a.reopenCurrent(ctx); reopenErr != nil {
-		return a.needRecovery(&backup.RollbackError{Cause: err, Rollback: reopenErr, Location: rollback})
+		return a.needRecovery(errors.Join(cause, fmt.Errorf("reopening previous data: %w", reopenErr)))
 	}
-	if discardErr := backup.DiscardRollback(rollback); discardErr != nil {
-		slog.Warn("previous data is back, but its rollback copy could not be removed", "rollback", rollback, "error", discardErr)
+	// Errors before the first move may have no rollback directory or marker.
+	if rollback != "" {
+		if err := backup.CompleteRestore(a.Configuration.DataDirectory, rollback); err != nil {
+			return a.needRecovery(errors.Join(cause, err))
+		}
+		if discardErr := backup.DiscardRollback(rollback); discardErr != nil {
+			slog.Warn("previous data is back, but its rollback directory could not be removed", "rollback", rollback, "error", discardErr)
+		}
 	}
 	a.resumeBackground()
-	return err
+	return cause
 }
 
 // reopenCurrent opens whatever data is now in place and loads its key, with
 // its own time budget, so it still runs when the request or the budget for
 // finishing the restore has ended.
 func (a *Application) reopenCurrent(request context.Context) error {
+	if err := backup.CheckRestoreFiles(a.Configuration.DataDirectory); err != nil {
+		return err
+	}
 	ctx, cancel := maintenanceContext(request)
 	defer cancel()
 	if err := a.Store.Reopen(ctx, ""); err != nil {
@@ -445,8 +508,12 @@ func (a *Application) reopenCurrent(request context.Context) error {
 // needRecovery leaves Keeps refusing every request, with workers stopped,
 // until an administrator recovers the data by hand.
 func (a *Application) needRecovery(err error) error {
-	slog.Error("restore failed and the previous data could not be confirmed; Keeps is unavailable until recovered by hand (see docs/recovery.md)", "error", err)
 	a.gate.recoveryNeeded.Store(true)
+	data := a.Configuration.DataDirectory
+	if recordErr := backup.EnsureRecovery(data); recordErr != nil {
+		slog.Error("could not persist recovery state", "error", recordErr)
+	}
+	slog.Error("restore outcome uncertain; Keeps is unavailable until manual recovery", "error", err, "recovery", backup.CheckRecovery(data))
 	return errRecoveryNeeded
 }
 
@@ -455,6 +522,9 @@ func (a *Application) keyPath() string {
 }
 
 func (a *Application) afterSwap(ctx context.Context) error {
+	if err := backup.CheckRestoreFiles(a.Configuration.DataDirectory); err != nil {
+		return err
+	}
 	if err := a.Store.Reopen(ctx, a.Configuration.Directory(config.BackupDirectoryName)); err != nil {
 		return err
 	}
@@ -464,12 +534,21 @@ func (a *Application) afterSwap(ctx context.Context) error {
 	return a.FinishRestore(ctx)
 }
 
-// FinishRestore signs everyone out so restored data never revives old access.
+// FinishRestore discards access granted before the snapshot in the same
+// transaction as the completion event. Durable account factors stay intact.
 func (a *Application) FinishRestore(ctx context.Context) error {
-	if _, err := a.Store.Database.ExecContext(ctx, `DELETE FROM sessions`); err != nil {
-		return err
-	}
-	return audit.Record(ctx, a.Store.Database, 0, 0, audit.RestoreCompleted, "")
+	return a.Store.Transaction(ctx, func(tx *sql.Tx) error {
+		for _, statement := range []string{
+			`DELETE FROM sessions`,
+			`DELETE FROM recovery_capabilities`,
+			`DELETE FROM webauthn_challenges`,
+		} {
+			if _, err := tx.ExecContext(ctx, statement); err != nil {
+				return err
+			}
+		}
+		return audit.Record(ctx, tx, 0, 0, audit.RestoreCompleted, "")
+	})
 }
 
 // WriteBackup is used by the CLI backup command.

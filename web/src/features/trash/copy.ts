@@ -2,6 +2,8 @@ export const TRASH_COPY = {
   title: "Recently deleted",
   backLabel: "Back to items",
   deletedOn: (date: string) => `Deleted ${date}`,
+  readOnly: "This item is in Recently deleted. Restore it to make changes.",
+  refresh: "Item restored. Reload this page to see the changes.",
   restore: "Restore",
   restoreLabel: (name: string) => `Restore ${name}`,
   deletePermanently: "Delete permanently",

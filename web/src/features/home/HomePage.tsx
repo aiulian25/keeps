@@ -82,8 +82,8 @@ function EmptyHome() {
 export function HomePage() {
   const navigate = useNavigate();
   const recent = useItemsQuery(RECENT_QUERY);
-  const rooms = useGroups("rooms");
-  const unassignedCount = useUnassignedCount();
+  const rooms = useGroups("rooms", recent.version);
+  const unassignedCount = useUnassignedCount(recent.version);
   const trashItem = useTrashItem();
   const searchInput = useRef<HTMLInputElement>(null);
   const [search, setSearch] = useState("");

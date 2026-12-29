@@ -51,7 +51,7 @@ export function SessionsTab() {
           const device = describeUserAgent(session.userAgent);
           return (
             <SettingsRow
-              key={session.id}
+              key={session.generation}
               icon={<Monitor />}
               label={device}
               description={SESSIONS_COPY.lastActive(
@@ -73,7 +73,7 @@ export function SessionsTab() {
                     onClick={() =>
                       run(
                         session.id,
-                        () => revoke(session.id),
+                        () => revoke(session),
                         SESSIONS_COPY.signedOut,
                       )
                     }

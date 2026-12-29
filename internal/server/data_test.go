@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/csv"
+	"errors"
 	"fmt"
 	"mime/multipart"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 
 	"filippo.io/age"
 
+	"github.com/aiulian25/keeps/internal/auth"
 	"github.com/aiulian25/keeps/internal/backup"
 )
 
@@ -118,14 +120,16 @@ func TestBackupDuringWritesAndRestoreWithEverything(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := backup.Swap(fresh.application.Configuration.DataDirectory, staging); err != nil {
+	rollback, err := backup.Swap(fresh.application.Configuration.DataDirectory, staging)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := fresh.application.Store.Reopen(context.Background(), ""); err != nil {
+	if err := fresh.application.afterSwap(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	fresh.application.Keys.Reload(fresh.application.keyPath())
-	fresh.application.FinishRestore(context.Background())
+	if err := backup.CompleteRestore(fresh.application.Configuration.DataDirectory, rollback); err != nil {
+		t.Fatal(err)
+	}
 
 	visitor := fresh.newClient()
 	signIn := visitor.do(http.MethodPost, "/api/v1/sessions", map[string]string{"username": testUsername, "password": testPassword})
@@ -199,6 +203,108 @@ func TestRestoreThroughBrowserRevokesSessionsAndRejectsBadArchives(t *testing.T)
 	if count != 0 {
 		t.Fatal("restore did not replace data")
 	}
+}
+
+func TestBrowserRestoreDiscardsTransientGrants(t *testing.T) {
+	server := newTestServer(t)
+	app := server.application
+	ctx := t.Context()
+	server.claimed()
+	reset, err := app.Auth.IssueRecoveryCapability(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Issuing a host reset ends sessions. Sign in again before backing up.
+	login := func() *testClient {
+		client := server.newClient()
+		if r := client.do(http.MethodPost, "/api/v1/sessions", map[string]string{"username": testUsername, "password": testPassword}); r.Status != http.StatusOK {
+			t.Fatalf("password login: %d", r.Status)
+		}
+		return client
+	}
+	client := login()
+	client.refreshCSRF()
+	var setup struct{ Secret string }
+	client.do(http.MethodPost, "/api/v1/account/totp", nil).json(t, &setup)
+	var codes struct{ RecoveryCodes []string }
+	client.do(http.MethodPost, "/api/v1/account/totp/confirm", map[string]string{"code": currentCode(t, setup.Secret, 0)}).json(t, &codes)
+	if len(codes.RecoveryCodes) != 10 {
+		t.Fatal("enrollment failed")
+	}
+	client.refreshCSRF()
+	archived := server.newClient()
+	url := server.url("/")
+	archived.client.Jar.SetCookies(url, client.client.Jar.Cookies(url))
+	var owner auth.Principal
+	if err := app.Store.Database.QueryRow("SELECT id FROM users WHERE username=?", testUsername).Scan(&owner.UserID); err != nil {
+		t.Fatal(err)
+	}
+	start, err := app.Auth.BeginPasskeyLogin(ctx, "localhost")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg, err := app.Auth.BeginPasskeyRegistration(ctx, owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkTransient := func(sessions, resets, challenges int) {
+		t.Helper()
+		var a, b, c int
+		err := app.Store.Database.QueryRow(`SELECT (SELECT count(*) FROM sessions),
+			(SELECT count(*) FROM recovery_capabilities WHERE used_at IS NULL),
+			(SELECT count(*) FROM webauthn_challenges)`).Scan(&a, &b, &c)
+		if err != nil || a != sessions || b != resets || c != challenges {
+			t.Fatalf("sessions %d, resets %d, challenges %d: %v", a, b, c, err)
+		}
+	}
+	checkTransient(1, 1, 2)
+	archive := client.fetchDownload("/api/v1/backups", map[string]string{"passphrase": backupPassphrase})
+	if archive.Status != http.StatusOK {
+		t.Fatalf("archive: %d", archive.Status)
+	}
+	// Invalidate grants after the snapshot, then fail a separate restore
+	// at its final audit write. The live generation must survive the swap.
+	if _, err := app.Store.Database.Exec(`UPDATE recovery_capabilities SET used_at='used'; DELETE FROM webauthn_challenges`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.Auth.BeginPasskeyLogin(ctx, "localhost"); err != nil {
+		t.Fatal(err)
+	}
+	fault := backupWithRestoreEventFailure(t, client)
+	if r := client.restore(fault, backupPassphrase); r.code() != "restore_rolled_back" {
+		t.Fatalf("failed restore: %d %s", r.Status, r.code())
+	}
+	checkTransient(1, 0, 1)
+	if r := client.restore(archive.Body, backupPassphrase); r.Status != http.StatusOK {
+		t.Fatalf("restore: %d %s", r.Status, r.code())
+	}
+	checkTransient(0, 0, 0)
+	if archived.do(http.MethodGet, "/api/v1/account", nil).Status != http.StatusUnauthorized {
+		t.Fatal("archived cookie retained access")
+	}
+	if _, err := app.Auth.RecoverAdministrator(ctx, reset, "a different long password", "test", "localhost"); !errors.Is(err, auth.ErrRecoveryInvalid) {
+		t.Fatalf("archived reset: %v", err)
+	}
+	if _, err := app.Auth.FinishPasskeyLogin(ctx, start.ChallengeID, nil, "test", "localhost"); !errors.Is(err, auth.ErrPasskeyChallenge) {
+		t.Fatalf("archived login: %v", err)
+	}
+	if err := app.Auth.FinishPasskeyRegistration(ctx, owner, reg.ChallengeID, "fixture", nil); !errors.Is(err, auth.ErrPasskeyChallenge) {
+		t.Fatalf("archived registration: %v", err)
+	}
+	fresh := login()
+	if fresh.do(http.MethodGet, "/api/v1/account", nil).Status != http.StatusUnauthorized {
+		t.Fatal("restored account lost second-factor requirement")
+	}
+	if r := fresh.do(http.MethodPost, "/api/v1/sessions/second-factor", map[string]string{"recoveryCode": codes.RecoveryCodes[0]}); r.Status != http.StatusOK {
+		t.Fatalf("restored recovery code: %d", r.Status)
+	}
+	if _, err := app.Auth.BeginPasskeyLogin(ctx, "localhost"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := app.Auth.BeginPasskeyRegistration(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+	checkTransient(1, 0, 2)
 }
 
 func hostileArchive(t *testing.T, entries []tar.Header) []byte {

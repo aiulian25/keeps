@@ -11,6 +11,8 @@ services:
     env_file: .env
     environment:
       APP_ORIGIN: ${APP_ORIGIN:?set APP_ORIGIN in .env}
+      # verify-backup extracts the database into a private directory on local disk.
+      TMPDIR: ${TMPDIR:-/data}
     user: "74532:74532"
     read_only: true
     cap_drop: [ALL]

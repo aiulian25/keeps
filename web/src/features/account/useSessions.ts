@@ -30,8 +30,8 @@ export function useSessions() {
     load();
   }, [load]);
 
-  const revoke = async (id: number) => {
-    await withReauthentication(() => accountApi.revokeSession(id));
+  const revoke = async (session: SessionSummary) => {
+    await withReauthentication(() => accountApi.revokeSession(session));
     await load();
   };
 

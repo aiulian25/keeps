@@ -7,6 +7,7 @@ import { Lightbox, LIGHTBOX_COPY } from "../../components/Lightbox";
 import { useSwipeTrack } from "../../components/useSwipeTrack";
 import { MAIN_PHOTO_COPY } from "../attachments/copy";
 import { DETAIL_COPY } from "./itemsCopy";
+import { useRetainedItem } from "../trash/retained";
 import styles from "./ItemDetail.module.css";
 
 interface PhotoGalleryProps {
@@ -41,6 +42,7 @@ export function PhotoGallery({
   onRemove,
   addControl,
 }: PhotoGalleryProps) {
+  const readOnly = useRetainedItem();
   const ordered = mainPhotoFirst(photos, primaryPhotoId);
   const { trackReference, index, goTo } = useSwipeTrack(ordered.length);
   const [viewerStart, setViewerStart] = useState<number | null>(null);
@@ -107,9 +109,11 @@ export function PhotoGallery({
             </button>
           ))}
         </div>
-        <div className={styles.photoMenu}>
-          <OverflowMenu label={DETAIL_COPY.photoActions} actions={actions} />
-        </div>
+        {!readOnly && (
+          <div className={styles.photoMenu}>
+            <OverflowMenu label={DETAIL_COPY.photoActions} actions={actions} />
+          </div>
+        )}
         <span className={styles.fullSizeHint} aria-hidden="true">
           <Maximize2 />
         </span>
@@ -119,7 +123,7 @@ export function PhotoGallery({
             {MAIN_PHOTO_COPY.mainPhoto}
           </span>
         )}
-        {several && !isMain && (
+        {!readOnly && several && !isMain && (
           <button
             type="button"
             className={styles.useAsMain}

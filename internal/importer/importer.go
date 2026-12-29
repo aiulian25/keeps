@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/aiulian25/keeps/internal/attachments"
+	"github.com/aiulian25/keeps/internal/blob"
 	"github.com/aiulian25/keeps/internal/config"
 	"github.com/aiulian25/keeps/internal/httpapi"
 	"github.com/aiulian25/keeps/internal/importer/extract"
@@ -66,15 +67,17 @@ func NewService(database *store.Store, fetcher Fetcher, attachmentService *attac
 }
 
 type Candidate struct {
-	Name         string       `json:"name"`
-	Description  string       `json:"description"`
-	Brand        string       `json:"brand"`
-	Model        string       `json:"model"`
-	SKU          string       `json:"sku"`
-	ListingPrice *items.Money `json:"listingPrice"`
-	Availability string       `json:"availability"`
-	Seller       string       `json:"seller"`
-	ImageIDs     []int64      `json:"imageIds"`
+	// One-based within this draft. Alternatives share product fields and photos.
+	ProductNumber int          `json:"productNumber,omitempty"`
+	Name          string       `json:"name"`
+	Description   string       `json:"description"`
+	Brand         string       `json:"brand"`
+	Model         string       `json:"model"`
+	SKU           string       `json:"sku"`
+	ListingPrice  *items.Money `json:"listingPrice"`
+	Availability  string       `json:"availability"`
+	Seller        string       `json:"seller"`
+	ImageIDs      []int64      `json:"imageIds"`
 }
 
 type Result struct {
@@ -85,12 +88,13 @@ type Result struct {
 }
 
 type Draft struct {
-	ID          string `json:"id"`
-	State       string `json:"state"`
-	ErrorCode   string `json:"errorCode,omitempty"`
-	SourceURL   string `json:"sourceUrl"`
-	SourceHost  string `json:"sourceHost"`
-	RetrievedAt string `json:"retrievedAt,omitempty"`
+	ID          string                   `json:"id"`
+	State       string                   `json:"state"`
+	ErrorCode   string                   `json:"errorCode,omitempty"`
+	SourceURL   string                   `json:"sourceUrl"`
+	SourceHost  string                   `json:"sourceHost"`
+	RetrievedAt string                   `json:"retrievedAt,omitempty"`
+	Images      []attachments.Attachment `json:"images,omitempty"`
 	Result
 }
 
@@ -143,11 +147,49 @@ func (s *Service) signal() {
 }
 
 func (s *Service) Get(ctx context.Context, householdID int64, identifier string) (Draft, error) {
+	draft, err := readDraft(s.store.Database.QueryRowContext(ctx, draftQuery, identifier, householdID))
+	if err != nil || len(draft.Candidates) == 0 {
+		return draft, err
+	}
+
+	// The stored candidates only contain numbers. Resolve each photo once
+	// through its live draft link, since an unlinked ID can be reused.
+	rows, err := s.store.Database.QueryContext(ctx, `SELECT a.id, a.kind, a.filename, a.media_type, a.size_bytes,
+			a.preview_key IS NOT NULL, a.created_at, a.storage_key
+		FROM import_images i JOIN attachments a ON a.id = i.attachment_id
+		WHERE i.import_id = ? AND a.household_id = ? AND a.kind = 'photo' ORDER BY i.position`, identifier, householdID)
+	if err != nil {
+		return Draft{}, err
+	}
+	defer rows.Close()
+	linked := make(map[int64]bool)
+	for rows.Next() {
+		var image attachments.Attachment
+		var key string
+		if err := rows.Scan(&image.ID, &image.Kind, &image.Filename, &image.MediaType, &image.SizeBytes,
+			&image.HasPreview, &image.CreatedAt, &key); err != nil {
+			return Draft{}, err
+		}
+		image.Token = blob.AttachmentToken(key)
+		draft.Images = append(draft.Images, image)
+		linked[image.ID] = true
+	}
+	if err := rows.Err(); err != nil {
+		return Draft{}, err
+	}
+	for index, candidate := range draft.Candidates {
+		draft.Candidates[index].ImageIDs = savedImages(candidate.ImageIDs, linked)
+	}
+	return draft, nil
+}
+
+const draftQuery = `SELECT id, state, error_code, source_url, result_json, retrieved_at FROM imports WHERE id = ? AND household_id = ?`
+
+func readDraft(row *sql.Row) (Draft, error) {
 	var draft Draft
 	var resultJSON string
 	var retrieved sql.NullString
-	err := s.store.Database.QueryRowContext(ctx, `SELECT id, state, error_code, source_url, result_json, retrieved_at FROM imports WHERE id = ? AND household_id = ?`,
-		identifier, householdID).Scan(&draft.ID, &draft.State, &draft.ErrorCode, &draft.SourceURL, &resultJSON, &retrieved)
+	err := row.Scan(&draft.ID, &draft.State, &draft.ErrorCode, &draft.SourceURL, &resultJSON, &retrieved)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Draft{}, httpapi.ErrNotFound
 	}
@@ -164,18 +206,15 @@ func (s *Service) Get(ctx context.Context, householdID int64, identifier string)
 	if draft.Candidates == nil {
 		draft.Candidates = []Candidate{}
 	}
-	for index := range draft.Candidates {
-		draft.Candidates[index].ImageIDs = savedImages(draft.Candidates[index].ImageIDs)
-	}
 	return draft, nil
 }
 
-// savedImages drops the 0 IDs that drafts made by earlier versions could hold
-// for images that failed to download.
-func savedImages(identifiers []int64) []int64 {
+// Keep the candidate's photo order, dropping missing links and the 0 IDs
+// that drafts made by earlier versions could hold for failed downloads.
+func savedImages(identifiers []int64, linked map[int64]bool) []int64 {
 	saved := []int64{}
 	for _, identifier := range identifiers {
-		if identifier != 0 {
+		if identifier != 0 && linked[identifier] {
 			saved = append(saved, identifier)
 		}
 	}
@@ -183,9 +222,13 @@ func savedImages(identifiers []int64) []int64 {
 }
 
 func (s *Service) Cancel(ctx context.Context, householdID int64, identifier string) error {
-	result, err := s.store.Database.ExecContext(ctx, `UPDATE imports SET state = ?, updated_at = ? WHERE id = ? AND household_id = ? AND state IN (?, ?)`,
+	result, err := s.store.Database.ExecContext(ctx, `UPDATE imports SET state = ?, lease_expires_at = NULL, updated_at = ? WHERE id = ? AND household_id = ? AND state IN (?, ?)`,
 		StateCancelled, store.Now(), identifier, householdID, StateQueued, StateRunning)
 	if err != nil {
+		return err
+	}
+	if changed, _ := result.RowsAffected(); changed == 0 {
+		_, err := s.Get(ctx, householdID, identifier)
 		return err
 	}
 	s.mutex.Lock()
@@ -193,26 +236,45 @@ func (s *Service) Cancel(ctx context.Context, householdID int64, identifier stri
 		cancel()
 	}
 	s.mutex.Unlock()
-	if changed, _ := result.RowsAffected(); changed == 0 {
-		_, err := s.Get(ctx, householdID, identifier)
-		return err
-	}
 	return nil
 }
 
 // Save creates the item from the reviewed values. Imported values are kept
 // as listing data; the price paid and purchase date come only from the user.
 func (s *Service) Save(ctx context.Context, householdID int64, userID int64, identifier string, candidateIndex int, input items.Input, idempotencyKey string) (items.Item, error) {
-	draft, err := s.Get(ctx, householdID, identifier)
-	if err != nil {
-		return items.Item{}, err
+	claim := func(tx *sql.Tx) (*items.ImportOrigin, error) {
+		draft, err := readDraft(tx.QueryRowContext(ctx, draftQuery, identifier, householdID))
+		if err != nil {
+			return nil, err
+		}
+		if draft.State == StateSaved {
+			return nil, httpapi.NewError(http.StatusConflict, "import_already_saved", "This draft was already saved. Check your items.")
+		}
+		result, err := tx.ExecContext(ctx, `UPDATE imports SET state = ?, lease_expires_at = NULL, updated_at = ? WHERE id = ? AND household_id = ? AND state = ?`,
+			StateSaved, store.Now(), identifier, householdID, draft.State)
+		if err != nil {
+			return nil, err
+		}
+		if n, err := result.RowsAffected(); err != nil {
+			return nil, err
+		} else if n != 1 {
+			return nil, errors.New("save did not complete the import draft")
+		}
+		return importOrigin(draft, candidateIndex), nil
 	}
+	return s.items.Create(ctx, householdID, userID, idempotencyKey, input, &items.ImportSave{ID: identifier, Claim: claim})
+}
+
+func importOrigin(draft Draft, candidateIndex int) *items.ImportOrigin {
 	origin := &items.ImportOrigin{SourceURL: draft.SourceURL, SourceHost: draft.SourceHost, RetrievedAt: draft.RetrievedAt, ExtractorVersion: extract.Version, ImportedValues: map[string]string{}}
 	hasCandidate := candidateIndex >= 0 && candidateIndex < len(draft.Candidates)
 	if hasCandidate {
 		candidate := draft.Candidates[candidateIndex]
 		origin.Title = candidate.Name
-		origin.ImportedValues = map[string]string{"name": candidate.Name, "description": candidate.Description, "brand": candidate.Brand, "model": candidate.Model}
+		origin.ImportedValues = map[string]string{
+			"name": candidate.Name, "description": candidate.Description,
+			"brand": candidate.Brand, "model": candidate.Model, "seller": candidate.Seller,
+		}
 		if candidate.ListingPrice != nil {
 			minor, parseErr := money.ParseDecimal(candidate.ListingPrice.Amount, candidate.ListingPrice.Currency)
 			if parseErr == nil {
@@ -224,12 +286,7 @@ func (s *Service) Save(ctx context.Context, householdID int64, userID int64, ide
 	if origin.RetrievedAt == "" {
 		origin.RetrievedAt = store.Now()
 	}
-	item, err := s.items.Create(ctx, householdID, userID, idempotencyKey, input, origin)
-	if err != nil {
-		return items.Item{}, err
-	}
-	s.store.Database.ExecContext(ctx, `UPDATE imports SET state = ?, updated_at = ? WHERE id = ?`, StateSaved, store.Now(), identifier)
-	return item, nil
+	return origin
 }
 
 // RunBackground is the single bounded import worker.
@@ -250,57 +307,148 @@ func (s *Service) RunBackground(ctx context.Context) {
 	}
 }
 
-// recoverInterrupted requeues jobs that were running when the process
-// stopped, or fails them once their attempts are used up.
+// At startup the previous worker has stopped, even if its lease is still valid.
 func (s *Service) recoverInterrupted(ctx context.Context) {
-	s.store.Database.ExecContext(ctx, `UPDATE imports SET state = CASE WHEN attempts >= ? THEN ? ELSE ? END,
-		error_code = CASE WHEN attempts >= ? THEN ? ELSE error_code END, updated_at = ? WHERE state = ?`,
-		config.ImportMaximumAttempts, StateFailed, StateQueued, config.ImportMaximumAttempts, codeTimeout, store.Now(), StateRunning)
+	if err := s.recoverJobs(ctx, true); err != nil && ctx.Err() == nil {
+		slog.Warn("import startup recovery failed", "error", err)
+	}
+}
+
+// Retire expired attempts before claiming new work. Only drop the draft links
+// of rows we actually transitioned. Normal cleanup handles unreferenced files.
+func (s *Service) recoverJobs(ctx context.Context, startup bool) error {
+	return s.store.Transaction(ctx, func(tx *sql.Tx) error {
+		// FormatTime writes UTC RFC3339Nano. Remove the final Z so a whole
+		// second sorts before its fractional seconds, including at expiry.
+		now := store.Now()
+		rows, err := tx.QueryContext(ctx, `UPDATE imports SET state = CASE WHEN attempts >= ? THEN ? ELSE ? END,
+			error_code = CASE WHEN attempts >= ? THEN ? ELSE '' END, lease_expires_at = NULL, updated_at = ?
+			WHERE (state = ? AND (? OR lease_expires_at IS NULL OR rtrim(lease_expires_at, 'Z') <= rtrim(?, 'Z')))
+				OR (state = ? AND attempts >= ?) RETURNING id`,
+			config.ImportMaximumAttempts, StateFailed, StateQueued, config.ImportMaximumAttempts, codeTimeout, now,
+			StateRunning, startup, now, StateQueued, config.ImportMaximumAttempts)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		var recovered []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				return err
+			}
+			recovered = append(recovered, id)
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, id := range recovered {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM import_images WHERE import_id = ?", id); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func (s *Service) removeExpired(ctx context.Context) {
-	s.store.Database.ExecContext(ctx, `DELETE FROM imports WHERE expires_at < ? OR (state IN (?, ?) AND updated_at < ?)`,
+	_, err := s.store.Database.ExecContext(ctx, `DELETE FROM imports WHERE expires_at < ? OR (state IN (?, ?) AND updated_at < ?)`,
 		store.Now(), StateSaved, StateCancelled, store.FormatTime(time.Now().Add(-config.ImportLeaseDuration)))
+	if err != nil && ctx.Err() == nil {
+		slog.Warn("import cleanup failed", "error", err)
+	}
+}
+
+// The attempt number distinguishes successive owners of the same draft.
+type importJob struct {
+	id               string
+	attempt          int
+	householdID      int64
+	sourceURL        string
+	providedDocument string
 }
 
 func (s *Service) processNext(ctx context.Context) bool {
-	var identifier, sourceURL, providedDocument string
-	var householdID int64
+	// Check before every claim, including while the queue stays busy.
+	if err := s.recoverJobs(ctx, false); err != nil && ctx.Err() == nil {
+		// Recovery rolled back. Other queued work can still proceed.
+		slog.Warn("import lease recovery failed", "error", err)
+	}
+	var job importJob
 	err := s.store.Database.QueryRowContext(ctx, `UPDATE imports SET state = ?, attempts = attempts + 1, lease_expires_at = ?, updated_at = ?
-		WHERE id = (SELECT id FROM imports WHERE state = ? ORDER BY created_at LIMIT 1)
-		RETURNING id, source_url, household_id, provided_document`,
-		StateRunning, store.FormatTime(time.Now().Add(config.ImportLeaseDuration)), store.Now(), StateQueued).Scan(&identifier, &sourceURL, &householdID, &providedDocument)
+		WHERE id = (SELECT id FROM imports WHERE state = ? AND attempts < ? ORDER BY created_at LIMIT 1)
+		RETURNING id, source_url, household_id, provided_document, attempts`,
+		StateRunning, store.FormatTime(time.Now().Add(config.ImportLeaseDuration)), store.Now(), StateQueued, config.ImportMaximumAttempts).
+		Scan(&job.id, &job.sourceURL, &job.householdID, &job.providedDocument, &job.attempt)
 	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) && ctx.Err() == nil {
+			slog.Warn("import claim failed", "error", err)
+		}
 		return false
 	}
 
 	jobContext, cancel := context.WithTimeout(ctx, config.ImportTotalBudget)
 	s.mutex.Lock()
-	s.cancels[identifier] = cancel
+	s.cancels[job.id] = cancel
 	s.mutex.Unlock()
 	defer func() {
 		cancel()
 		s.mutex.Lock()
-		delete(s.cancels, identifier)
+		delete(s.cancels, job.id)
 		s.mutex.Unlock()
 	}()
 
-	result, errorCode := s.run(jobContext, householdID, identifier, sourceURL, providedDocument)
+	result, errorCode := s.run(jobContext, job)
+	s.publishResult(ctx, job, result, errorCode)
+	return true
+}
+
+// Retry just the database write, without fetching the page or images again.
+// Use the worker context so even a timed-out fetch can publish its failure.
+// On persistent errors the lease lets a later poll recover this attempt.
+func (s *Service) publishResult(ctx context.Context, job importJob, result Result, errorCode string) {
 	state := StateDone
 	if errorCode != "" {
 		state = StateFailed
 	}
-	encoded, _ := json.Marshal(result)
-	_, err = s.store.Database.ExecContext(ctx, `UPDATE imports SET state = ?, error_code = ?, result_json = ?, retrieved_at = ?, updated_at = ? WHERE id = ? AND state = ?`,
-		state, errorCode, string(encoded), store.Now(), store.Now(), identifier, StateRunning)
+	encoded, err := json.Marshal(result)
 	if err != nil {
-		slog.Warn("import result not saved", "error", err)
+		slog.Error("import result encoding failed", "id", job.id, "error", err)
+		return
 	}
-	return true
+	retrieved := store.Now()
+	for write := 1; write <= config.ImportResultWriteAttempts; write++ {
+		if write > 1 {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(config.ImportWorkerPollInterval):
+			}
+		}
+		// A cancellation, save or newer claim takes precedence over a late result.
+		var published string
+		err = s.store.Database.QueryRowContext(ctx, `UPDATE imports SET state = ?, error_code = ?, result_json = ?,
+			retrieved_at = ?, updated_at = ?, lease_expires_at = NULL WHERE id = ? AND state = ? AND attempts = ? RETURNING id`,
+			state, errorCode, string(encoded), retrieved, store.Now(), job.id, StateRunning, job.attempt).Scan(&published)
+		if errors.Is(err, sql.ErrNoRows) {
+			// Distinguish an ignored write from a claim we no longer own.
+			var owned bool
+			err = s.store.Database.QueryRowContext(ctx, `SELECT EXISTS(
+				SELECT 1 FROM imports WHERE id = ? AND state = ? AND attempts = ?)`,
+				job.id, StateRunning, job.attempt).Scan(&owned)
+			if err == nil && owned {
+				err = errors.New("import result update affected no rows")
+			}
+		}
+		if err == nil || ctx.Err() != nil {
+			return
+		}
+		slog.Warn("import result write failed", "id", job.id, "attempt", job.attempt, "write", write, "error", err)
+	}
 }
 
-func (s *Service) run(ctx context.Context, householdID int64, identifier string, sourceURL string, providedDocument string) (Result, string) {
-	pageURL, document, errorCode := s.pageContent(ctx, sourceURL, providedDocument)
+func (s *Service) run(ctx context.Context, job importJob) (Result, string) {
+	pageURL, document, errorCode := s.pageContent(ctx, job.sourceURL, job.providedDocument)
 	if errorCode != "" {
 		return Result{}, errorCode
 	}
@@ -309,8 +457,11 @@ func (s *Service) run(ctx context.Context, householdID int64, identifier string,
 		return Result{}, codeNoDetails
 	}
 	result := Result{PageTitle: extracted.PageTitle, Partial: extracted.Partial, Sources: extracted.Sources, Candidates: []Candidate{}}
-	for _, candidate := range extracted.Candidates {
-		result.Candidates = append(result.Candidates, convert(candidate))
+	for index, product := range extracted.Candidates {
+		result.Candidates = append(result.Candidates, Candidate{
+			ProductNumber: index + 1, Name: product.Name, Description: product.Description,
+			Brand: product.Brand, Model: product.Model, SKU: product.SKU, ImageIDs: []int64{},
+		})
 	}
 	if len(result.Candidates) == 0 && extracted.PageTitle == "" {
 		return result, codeNoDetails
@@ -319,7 +470,28 @@ func (s *Service) run(ctx context.Context, householdID int64, identifier string,
 		result.Candidates = []Candidate{{Name: extracted.PageTitle, ImageIDs: []int64{}}}
 		result.Partial = true
 	}
-	s.downloadImages(ctx, householdID, identifier, extracted, result.Candidates)
+	s.downloadImages(ctx, job, extracted, result.Candidates)
+	// Expand only after matching each product with its own downloaded photos.
+	// Keep the initial product indices stable, then append alternative offers.
+	for index, product := range extracted.Candidates {
+		if len(product.Offers) == 0 {
+			continue
+		}
+		base := result.Candidates[index]
+		primary := 0
+		for i, offer := range product.Offers {
+			if offer.Price != nil {
+				primary = i
+				break
+			}
+		}
+		result.Candidates[index] = withOffer(base, product.Offers[primary])
+		for i, offer := range product.Offers {
+			if i != primary {
+				result.Candidates = append(result.Candidates, withOffer(base, offer))
+			}
+		}
+	}
 	return result, ""
 }
 
@@ -343,20 +515,14 @@ func (s *Service) pageContent(ctx context.Context, sourceURL string, providedDoc
 	return page.FinalURL, page.Body, ""
 }
 
-func convert(candidate extract.Candidate) Candidate {
-	converted := Candidate{Name: candidate.Name, Description: candidate.Description, Brand: candidate.Brand, Model: candidate.Model, SKU: candidate.SKU, ImageIDs: []int64{}}
-	for _, offer := range candidate.Offers {
-		if offer.Price != nil && converted.ListingPrice == nil {
-			converted.ListingPrice = &items.Money{Amount: money.FormatDecimal(offer.Price.MinorUnits, offer.Price.Currency), Currency: offer.Price.Currency}
-		}
-		if converted.Availability == "" {
-			converted.Availability = offer.Availability
-		}
-		if converted.Seller == "" {
-			converted.Seller = offer.Seller
-		}
+// Copy a single offer, including its unknowns. Never fill gaps from a sibling.
+func withOffer(product Candidate, offer extract.Offer) Candidate {
+	product.Availability = offer.Availability
+	product.Seller = offer.Seller
+	if offer.Price != nil {
+		product.ListingPrice = &items.Money{Amount: money.FormatDecimal(offer.Price.MinorUnits, offer.Price.Currency), Currency: offer.Price.Currency}
 	}
-	return converted
+	return product
 }
 
 // downloadImages fetches up to the configured number of distinct candidate
@@ -364,7 +530,7 @@ func convert(candidate extract.Candidate) Candidate {
 // draft is still useful without photos. Every attempt counts towards the
 // limit, but only images that were saved and linked to the draft are shared
 // with the variants that use the same URL.
-func (s *Service) downloadImages(ctx context.Context, householdID int64, identifier string, extracted extract.Result, candidates []Candidate) {
+func (s *Service) downloadImages(ctx context.Context, job importJob, extracted extract.Result, candidates []Candidate) {
 	attempted := map[string]bool{}
 	saved := map[string]int64{}
 	for index, candidate := range extracted.Candidates {
@@ -378,7 +544,7 @@ func (s *Service) downloadImages(ctx context.Context, householdID int64, identif
 			if len(attempted) >= config.ImportImageCandidates || ctx.Err() != nil {
 				return
 			}
-			attachmentID, err := s.downloadImage(ctx, householdID, identifier, imageURL, len(attempted))
+			attachmentID, err := s.downloadImage(ctx, job, imageURL, len(attempted))
 			attempted[imageURL] = true
 			if err != nil || attachmentID == 0 {
 				continue
@@ -391,7 +557,7 @@ func (s *Service) downloadImages(ctx context.Context, householdID int64, identif
 
 var imageTypes = map[string]bool{"image/jpeg": true, "image/png": true, "image/webp": true}
 
-func (s *Service) downloadImage(ctx context.Context, householdID int64, identifier string, imageURL string, position int) (int64, error) {
+func (s *Service) downloadImage(ctx context.Context, job importJob, imageURL string, position int) (int64, error) {
 	response, err := s.fetcher.Get(ctx, imageURL, safefetch.DefaultImageLimits(), imageAccept)
 	if err != nil {
 		return 0, err
@@ -404,10 +570,13 @@ func (s *Service) downloadImage(ctx context.Context, householdID int64, identifi
 	if name == "." || name == "/" || !strings.Contains(name, ".") {
 		name = imageFilename
 	}
-	attachment, err := s.attachments.Save(ctx, householdID, attachments.KindPhoto, attachments.CleanFilename(name), sniffed, bytes.NewReader(response.Body))
+	attachment, err := s.attachments.Save(ctx, job.householdID, attachments.KindPhoto, attachments.CleanFilename(name), sniffed, bytes.NewReader(response.Body))
 	if err != nil {
 		return 0, err
 	}
-	_, err = s.store.Database.ExecContext(ctx, `INSERT INTO import_images (import_id, attachment_id, position) VALUES (?, ?, ?)`, identifier, attachment.ID, position)
-	return attachment.ID, err
+	var linked int64
+	err = s.store.Database.QueryRowContext(ctx, `INSERT INTO import_images (import_id, attachment_id, position)
+		SELECT id, ?, ? FROM imports WHERE id = ? AND state = ? AND attempts = ? RETURNING attachment_id`,
+		attachment.ID, position, job.id, StateRunning, job.attempt).Scan(&linked)
+	return linked, err
 }

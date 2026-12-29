@@ -171,17 +171,16 @@ export function ItemsPage() {
   const parameters = useItemsSearchParameters();
   const { query, search, update } = parameters;
   const results = useItemsQuery(query);
-  const [roomsVersion, setRoomsVersion] = useState(0);
-  const rooms = useGroups("rooms", roomsVersion);
+  const rooms = useGroups("rooms", results.version);
   const selectedRoom = rooms.find(
     (room) => String(room.id) === parameters.selectedRoom,
   );
   const countLabel = results.loading ? "" : ITEMS_COPY.count(results.total);
   const addState: AddItemState = { room: selectedRoom?.name };
-  const categories = useGroups("categories");
-  const tags = useGroups("tags");
-  const collections = useGroups("collections");
-  const unassignedCount = useUnassignedCount();
+  const categories = useGroups("categories", results.version);
+  const tags = useGroups("tags", results.version);
+  const collections = useGroups("collections", results.version);
+  const unassignedCount = useUnassignedCount(results.version);
   const [view, setView] = useViewMode();
   const [filtersOpen, setFiltersOpen] = useState(false);
   const filterPanelId = useId();
@@ -231,7 +230,8 @@ export function ItemsPage() {
         <RoomBanner
           room={selectedRoom}
           countLabel={countLabel}
-          onRoomChanged={() => setRoomsVersion((version) => version + 1)}
+          version={results.version}
+          onRoomChanged={results.reload}
         />
       ) : (
         <PageHeader

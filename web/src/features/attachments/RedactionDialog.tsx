@@ -149,6 +149,7 @@ function RedactablePage({
         <label className={styles.include}>
           <input
             type="checkbox"
+            disabled={locked}
             checked={page.include}
             onChange={(event) =>
               onChange({ ...page, include: event.target.checked })
@@ -163,6 +164,7 @@ function RedactablePage({
           <Button
             compact
             variant="ghost"
+            disabled={locked}
             onClick={() =>
               onChange({ ...page, boxes: page.boxes.slice(0, -1) })
             }
@@ -258,33 +260,45 @@ export function RedactionDialog({
       (list) => list?.map((item, at) => (at === index ? page : item)) ?? list,
     );
 
+  const close = () => {
+    downloads.current?.abort();
+    onClose();
+  };
+
   const download = async () => {
     if (!pages?.some((page) => page.include)) {
       setError(REDACTION_COPY.noPages);
       return;
     }
     const signal = downloads.current?.signal;
-    if (!signal) {
+    if (!signal || signal.aborted || busy) {
       return;
     }
     setBusy(true);
     setError("");
     try {
       const blob = await buildSharingCopy(pages, isPdf, signal);
+      signal.throwIfAborted();
       const link = document.createElement("a");
-      link.href = URL.createObjectURL(blob);
-      link.download = sharingFilename(attachment.filename, isPdf);
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      URL.revokeObjectURL(link.href);
+      const url = URL.createObjectURL(blob);
+      try {
+        link.href = url;
+        link.download = sharingFilename(attachment.filename, isPdf);
+        document.body.appendChild(link);
+        signal.throwIfAborted();
+        link.click();
+      } finally {
+        link.remove();
+        URL.revokeObjectURL(url);
+      }
     } catch (caught) {
+      if (signal.aborted) return;
       const tooLarge = caught instanceof SharingCopyTooLarge;
       setError(
         tooLarge ? REDACTION_COPY.outputTooLarge : REDACTION_COPY.failed,
       );
     } finally {
-      setBusy(false);
+      if (!signal.aborted) setBusy(false);
     }
   };
 
@@ -292,10 +306,10 @@ export function RedactionDialog({
     <Dialog
       open
       title={REDACTION_COPY.title(attachment.filename)}
-      onClose={onClose}
+      onClose={close}
       footer={
         <>
-          <Button onClick={onClose}>{COMMON.cancel}</Button>
+          <Button onClick={close}>{COMMON.cancel}</Button>
           <Button
             variant="primary"
             busy={busy}

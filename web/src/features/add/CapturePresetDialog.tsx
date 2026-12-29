@@ -8,7 +8,12 @@ import { COMMON } from "../../constants/copy";
 import { fieldErrors, formErrorMessage } from "../account/errors";
 import { conditionLabel, ITEM_COPY } from "../items/copy";
 import { PRESET_COPY } from "./copy";
-import { applyPreset, hasPresetDetails, presetFromInput } from "./presets";
+import {
+  PRESET_GROUP_FIELDS,
+  applyPreset,
+  hasPresetDetails,
+  presetFromInput,
+} from "./presets";
 import styles from "./Add.module.css";
 
 const FIELD_LABELS: Record<keyof PresetInput, string> = {
@@ -36,6 +41,7 @@ interface CapturePresetDialogProps {
   open: boolean;
   input: ItemInput;
   onApply: (next: ItemInput) => void;
+  onGroupErrors: (errors: Record<string, string>) => void;
   onClose: () => void;
 }
 
@@ -47,6 +53,7 @@ export function CapturePresetDialog({
   open,
   input,
   onApply,
+  onGroupErrors,
   onClose,
 }: CapturePresetDialogProps) {
   const [presets, setPresets] = useState<Preset[] | null>(null);
@@ -80,7 +87,18 @@ export function CapturePresetDialog({
       const created = await presetsApi.create(presetFromInput(name, input));
       setPresets((list) => [...(list ?? []), created]);
       setName("");
+      onGroupErrors({});
     } catch (caught) {
+      const fields = fieldErrors(caught);
+      const groups: Record<string, string> = {};
+      for (const key of PRESET_GROUP_FIELDS) {
+        if (fields[key]) groups[key] = fields[key];
+      }
+      if (Object.keys(groups).length) {
+        onGroupErrors(groups);
+        onClose();
+        if (!fields.name) return;
+      }
       setError(caught);
     } finally {
       setSaving(false);

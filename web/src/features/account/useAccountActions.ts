@@ -1,5 +1,5 @@
 import { accountApi } from "../../api/endpoints";
-import type { Account } from "../../api/types";
+import type { Account, PasskeySummary } from "../../api/types";
 import { useSession } from "../../session/SessionContext";
 import { createPasskey } from "../../session/webauthn";
 import { useReauthenticated } from "./ReauthProvider";
@@ -10,8 +10,22 @@ type AccountChanges = Partial<
 
 /** Every account and security change, with reauthentication handled. */
 export function useAccountActions() {
-  const { replaceAccount, refresh } = useSession();
+  const { account, replaceAccount, refresh } = useSession();
   const { withReauthentication } = useReauthenticated();
+
+  // Adopt the new CSRF value before the one-time codes are displayed.
+  // Refresh can fail after the browser has already accepted the new cookie.
+  const rotateFactorSession = (enabled: boolean) => (csrfToken: string) => {
+    if (account) {
+      replaceAccount({
+        ...account,
+        csrfToken,
+        totpEnabled: enabled,
+        totpDisableVerified: false,
+        recoveryCodesRemaining: enabled ? account.recoveryCodesRemaining : 0,
+      });
+    }
+  };
 
   return {
     update: async (changes: AccountChanges) =>
@@ -28,42 +42,40 @@ export function useAccountActions() {
     addPasskey: async (name: string) => {
       const start = await withReauthentication(() => accountApi.passkeyBegin());
       const credential = await createPasskey(start.options);
+      // A confirmation deadline can pass during the browser prompt. Only
+      // retry finish, with the same in-memory response to the same challenge.
+      const registration = { challengeId: start.challengeId, name, credential };
       replaceAccount(
-        await accountApi.passkeyFinish({
-          challengeId: start.challengeId,
-          name,
-          credential,
-        }),
+        await withReauthentication(() =>
+          accountApi.passkeyFinish(registration),
+        ),
       );
     },
-    renamePasskey: async (id: number, name: string) =>
+    renamePasskey: async (passkey: PasskeySummary, name: string) =>
       replaceAccount(
-        await withReauthentication(() => accountApi.passkeyRename(id, name)),
+        await withReauthentication(() =>
+          accountApi.passkeyRename(passkey, name),
+        ),
       ),
-    removePasskey: async (id: number) =>
+    removePasskey: async (passkey: PasskeySummary) =>
       replaceAccount(
-        await withReauthentication(() => accountApi.passkeyRemove(id)),
+        await withReauthentication(() => accountApi.passkeyRemove(passkey)),
       ),
 
     beginAuthenticator: () =>
       withReauthentication(() => accountApi.totpBegin()),
-    confirmAuthenticator: async (code: string) => {
-      const { recoveryCodes } = await withReauthentication(() =>
-        accountApi.totpConfirm(code),
-      );
-      await refresh();
-      return recoveryCodes;
+    confirmAuthenticator: (code: string) =>
+      withReauthentication(() =>
+        accountApi.totpConfirm(code, rotateFactorSession(true)),
+      ),
+    turnOffAuthenticator: async (
+      proof: Parameters<typeof accountApi.totpDisable>[0],
+    ) => {
+      await accountApi.totpDisable(proof, rotateFactorSession(false));
     },
-    turnOffAuthenticator: async () => {
-      await withReauthentication(() => accountApi.totpDisable());
-      await refresh();
-    },
-    newRecoveryCodes: async () => {
-      const { recoveryCodes } = await withReauthentication(() =>
-        accountApi.recoveryCodes(),
-      );
-      await refresh();
-      return recoveryCodes;
-    },
+    newRecoveryCodes: () =>
+      withReauthentication(() =>
+        accountApi.recoveryCodes(rotateFactorSession(true)),
+      ),
   };
 }

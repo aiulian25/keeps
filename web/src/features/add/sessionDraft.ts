@@ -16,10 +16,14 @@ import { MANUAL_DRAFT_VERSION } from "./copy";
 export interface ManualDraft {
   entry: string;
   input: Partial<ItemInput>;
+  /** Only present while the user decides how to fit a link into full notes. */
+  pendingLink?: string;
+  purchaseUnavailable?: boolean;
   idempotencyKey: string;
   uploads: Attachment[];
+  unverifiedFiles?: boolean;
   unfinishedUploads: number;
-  mainPhotoId: number | null;
+  mainPhotoToken?: string;
 }
 
 const ATTACHMENT_KINDS: readonly string[] = ["photo", "invoice", "document"];
@@ -28,6 +32,8 @@ function isAttachment(value: unknown): value is Attachment {
   const candidate = value as Partial<Attachment> | null;
   return (
     typeof candidate?.id === "number" &&
+    Number.isSafeInteger(candidate.id) &&
+    candidate.id > 0 &&
     typeof candidate.filename === "string" &&
     ATTACHMENT_KINDS.includes(candidate.kind ?? "")
   );
@@ -42,18 +48,29 @@ function draftFrom(stored: Record<string, unknown>): ManualDraft | null {
     return null;
   }
   const uploads = Array.isArray(stored.uploads) ? stored.uploads : [];
+  const files = uploads.filter(isAttachment);
   return {
     entry: stored.entry,
     input: stored.input as Partial<ItemInput>,
+    pendingLink:
+      typeof stored.pendingLink === "string" ? stored.pendingLink : undefined,
+    purchaseUnavailable:
+      typeof stored.purchaseUnavailable === "boolean"
+        ? stored.purchaseUnavailable
+        : undefined,
     idempotencyKey:
       typeof stored.idempotencyKey === "string" ? stored.idempotencyKey : "",
-    uploads: uploads.filter(isAttachment),
+    uploads: files,
+    unverifiedFiles:
+      stored.unverifiedFiles === true || files.length !== uploads.length,
     unfinishedUploads:
       typeof stored.unfinishedUploads === "number"
         ? stored.unfinishedUploads
         : 0,
-    mainPhotoId:
-      typeof stored.mainPhotoId === "number" ? stored.mainPhotoId : null,
+    mainPhotoToken:
+      typeof stored.mainPhotoToken === "string"
+        ? stored.mainPhotoToken
+        : undefined,
   };
 }
 
@@ -68,7 +85,6 @@ function legacyDraft(stored: Record<string, unknown>): ManualDraft | null {
     idempotencyKey: "",
     uploads: [],
     unfinishedUploads: 0,
-    mainPhotoId: null,
   };
 }
 

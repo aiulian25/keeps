@@ -1,10 +1,12 @@
+import type { PreparedFile } from "../../api/types";
+import { usePreparedDownload } from "./usePreparedDownload";
 import { useId, useState, type FormEvent } from "react";
 import { Button } from "../../components/Button";
 import { Dialog } from "../../components/Dialog";
 import { FormError } from "../../components/form/Field";
 import { COMMON } from "../../constants/copy";
 import { errorMessage } from "../account/errors";
-import { EXPORT_COPY } from "./copy";
+import { EXPORT_COPY, DATA_COPY } from "./copy";
 import type { ExportFormat } from "./useDataActions";
 import styles from "./Data.module.css";
 
@@ -23,38 +25,42 @@ const FORMAT_OPTIONS: {
 
 interface ExportDialogProps {
   open: boolean;
-  onExport: (format: ExportFormat) => Promise<void>;
+  onPrepare: (format: ExportFormat) => Promise<PreparedFile>;
+  onDownload: (file: PreparedFile) => Promise<void>;
   onClose: () => void;
 }
 
-export function ExportDialog({ open, onExport, onClose }: ExportDialogProps) {
+export function ExportDialog({
+  open,
+  onPrepare,
+  onDownload,
+  onClose,
+}: ExportDialogProps) {
   const formId = useId();
   const [format, setFormat] = useState<ExportFormat>("csv");
-  const [error, setError] = useState<unknown>(null);
-  const [busy, setBusy] = useState(false);
-
-  const submit = async (event: FormEvent) => {
+  const {
+    pending,
+    busy,
+    error,
+    close,
+    submit: deliver,
+  } = usePreparedDownload(() => onPrepare(format), onDownload, onClose);
+  const submit = (event: FormEvent) => {
     event.preventDefault();
-    setBusy(true);
-    setError(null);
-    try {
-      await onExport(format);
-      onClose();
-    } catch (caught) {
-      setError(caught);
-    } finally {
-      setBusy(false);
-    }
+    void deliver();
   };
 
   return (
     <Dialog
       open={open}
+      dismissible={!busy}
       title={EXPORT_COPY.title}
-      onClose={onClose}
+      onClose={close}
       footer={
         <>
-          <Button onClick={onClose}>{COMMON.cancel}</Button>
+          <Button disabled={busy} onClick={close}>
+            {COMMON.cancel}
+          </Button>
           <Button
             type="submit"
             form={formId}
@@ -69,7 +75,15 @@ export function ExportDialog({ open, onExport, onClose }: ExportDialogProps) {
     >
       <form id={formId} onSubmit={submit} className="stack">
         <FormError message={errorMessage(error)} />
-        <fieldset className={styles.choices}>
+        {pending && (
+          <p>
+            {pending.filename} ·{" "}
+            {DATA_COPY.availableUntil(
+              new Date(pending.expiresAt).toLocaleTimeString(),
+            )}
+          </p>
+        )}
+        <fieldset disabled={busy || !!pending} className={styles.choices}>
           <legend className="visually-hidden">{EXPORT_COPY.legend}</legend>
           {FORMAT_OPTIONS.map((option) => (
             <label key={option.format} className={styles.choice}>

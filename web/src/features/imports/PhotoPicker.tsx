@@ -1,13 +1,14 @@
 import { useState } from "react";
 import { ChevronLeft, ChevronRight, ImageOff, Star } from "lucide-react";
 import { attachmentUrl } from "../../api/client";
+import type { Attachment } from "../../api/types";
 import { IconButton } from "../../components/Button";
 import { MAIN_PHOTO_COPY } from "../attachments/copy";
 import { IMPORT_COPY } from "./copy";
 import styles from "./Import.module.css";
 
 interface PhotoPickerProps {
-  photoIds: number[];
+  photos: Attachment[];
   keptIds: number[];
   onKeptChange: (ids: number[]) => void;
   mainId: number | null;
@@ -17,7 +18,7 @@ interface PhotoPickerProps {
 
 /** The shop's photos, one at a time; each can be left out before saving. */
 export function PhotoPicker({
-  photoIds,
+  photos,
   keptIds,
   onKeptChange,
   mainId,
@@ -25,7 +26,7 @@ export function PhotoPicker({
   itemName,
 }: PhotoPickerProps) {
   const [index, setIndex] = useState(0);
-  if (photoIds.length === 0) {
+  if (photos.length === 0) {
     return (
       <div className={styles.noPhoto}>
         <ImageOff aria-hidden="true" />
@@ -33,8 +34,8 @@ export function PhotoPicker({
       </div>
     );
   }
-  const count = photoIds.length;
-  const current = photoIds[index % count];
+  const count = photos.length;
+  const { id: current, token } = photos[index % count];
   const kept = keptIds.includes(current);
   const isMain = current === mainId;
   const toggle = () =>
@@ -50,7 +51,7 @@ export function PhotoPicker({
     >
       <img
         className={styles.photo}
-        src={attachmentUrl(current, "preview")}
+        src={attachmentUrl(current, "preview", token)}
         alt={IMPORT_COPY.photoAlt(itemName)}
         data-left-out={!kept || undefined}
       />

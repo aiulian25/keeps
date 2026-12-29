@@ -30,16 +30,15 @@ const (
 )
 
 const (
-	ItemNameMaximumLength   = 200
-	ItemTextMaximumLength   = 10000
-	ItemShortTextMaximum    = 200
-	GroupNameMaximumLength  = 80
-	PageSizeDefault         = 50
-	PageSizeMaximum         = 200
-	DocumentsPageSize       = 100
-	RecentlyAddedCount      = 8
-	IdempotencyKeyLifetime  = 24 * time.Hour
-	SearchQueryMaximumBytes = 200
+	ItemNameMaximumLength      = 200
+	ItemTextMaximumLength      = 10000
+	ItemShortTextMaximum       = 200
+	GroupNameMaximumLength     = 80
+	PageSizeDefault            = 50
+	PageSizeMaximum            = 200
+	DocumentsPageSize          = 100
+	IdempotencyKeyMaximumBytes = 255
+	SearchQueryMaximumBytes    = 200
 )
 
 const (
@@ -54,12 +53,13 @@ const (
 )
 
 const (
-	ImportTotalBudget        = 20 * time.Second
-	ImportMaximumAttempts    = 2
-	ImportLeaseDuration      = 60 * time.Second
-	ImportDraftLifetime      = 7 * 24 * time.Hour
-	ImportImageCandidates    = 5
-	ImportWorkerPollInterval = 500 * time.Millisecond
+	ImportTotalBudget         = 20 * time.Second
+	ImportMaximumAttempts     = 2
+	ImportResultWriteAttempts = 3
+	ImportLeaseDuration       = 60 * time.Second
+	ImportDraftLifetime       = 7 * 24 * time.Hour
+	ImportImageCandidates     = 5
+	ImportWorkerPollInterval  = 500 * time.Millisecond
 )
 
 const (

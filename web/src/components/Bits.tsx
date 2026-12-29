@@ -70,13 +70,21 @@ export function Disclosure({
   openSummary,
   children,
   defaultOpen = false,
+  revealOn,
 }: {
   summary: string;
   openSummary?: string;
   children: ReactNode;
   defaultOpen?: boolean;
+  /** A new validation result opens the panel without remounting its children. */
+  revealOn?: object;
 }) {
-  const [open, setOpen] = useState(defaultOpen);
+  const [open, setOpen] = useState(defaultOpen || Boolean(revealOn));
+  const [previous, setPrevious] = useState(revealOn);
+  if (previous !== revealOn) {
+    setPrevious(revealOn);
+    if (revealOn) setOpen(true);
+  }
   const panelId = useId();
   return (
     <div className={styles.disclosure}>

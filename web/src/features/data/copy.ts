@@ -12,6 +12,7 @@ export const DATA_COPY = {
   recentlyDeleted: "Recently deleted",
   recentlyDeletedDescription: "View and restore items you've deleted.",
   view: "View",
+  availableUntil: (time: string) => `Link expires at ${time}`,
   downloadStarting: "Your download will start in a moment.",
 } as const;
 

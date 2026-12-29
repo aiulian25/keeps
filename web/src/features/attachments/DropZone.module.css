@@ -82,9 +82,13 @@
   font-size: var(--font-size-label);
 }
 
-.name {
+.file {
   flex: 1;
   min-width: 0;
+}
+
+.name {
+  display: block;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

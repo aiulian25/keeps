@@ -21,7 +21,7 @@ import { BackupDialog } from "./BackupDialog";
 import { ABOUT_COPY, BACKUP_COPY, DATA_COPY } from "./copy";
 import { ExportDialog } from "./ExportDialog";
 import { RestoreDialog } from "./RestoreDialog";
-import { useDataActions, type ExportFormat } from "./useDataActions";
+import { useDataActions } from "./useDataActions";
 import { useRunningVersion } from "./useRunningVersion";
 
 type OpenDialog = "export" | "backup" | "restore" | null;
@@ -35,13 +35,13 @@ export function DataTab() {
   const close = () => setOpenDialog(null);
 
   // The file is complete on the server; only the browser download remains.
-  const exportData = async (format: ExportFormat) => {
-    await actions.exportData(format);
+  const downloadExport = async (prepared: PreparedFile) => {
+    await actions.download(prepared);
     notify({ title: DATA_COPY.downloadStarting });
   };
 
-  const downloadBackup = (prepared: PreparedFile) => {
-    actions.download(prepared);
+  const downloadBackup = async (prepared: PreparedFile) => {
+    await actions.download(prepared);
     notify({
       title: BACKUP_COPY.startedTitle,
       detail: BACKUP_COPY.startedDetail(prepared.filename),
@@ -103,7 +103,8 @@ export function DataTab() {
         </SettingsCard>
         <ExportDialog
           open={openDialog === "export"}
-          onExport={exportData}
+          onPrepare={actions.prepareExport}
+          onDownload={downloadExport}
           onClose={close}
         />
         <BackupDialog

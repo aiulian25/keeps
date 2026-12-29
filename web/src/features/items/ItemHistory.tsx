@@ -1,6 +1,6 @@
-import type { Revision } from "../../api/types";
+import type { Item, Revision } from "../../api/types";
 import { ITEM_COPY } from "./copy";
-import { formatDay } from "./itemFormat";
+import { formatDateTime, formatDay } from "./itemFormat";
 import { DETAIL_COPY } from "./itemsCopy";
 import styles from "./ItemDetail.module.css";
 
@@ -31,6 +31,64 @@ const SOURCE_LABELS: Record<Revision["source"], string> = {
   import: DETAIL_COPY.sourceImport,
   restore: DETAIL_COPY.sourceRestore,
 };
+
+const REVIEW_FIELDS = new Set([
+  "name",
+  "description",
+  "brand",
+  "model",
+  "seller",
+]);
+
+// Older saves can have entries for empty suggestions or no entries at all.
+// A revision's source describes the save as a whole, never individual fields.
+export function CurrentFieldSources({ item }: { item: Item }) {
+  const fields = Object.keys(FIELD_LABELS).filter((field) => {
+    const source = item.fieldSources?.[field];
+    if (
+      source !== "user" &&
+      !(source === "import" && REVIEW_FIELDS.has(field))
+    ) {
+      return false;
+    }
+    if (field === "attachments") {
+      return item.photos.length + item.documents.length > 0;
+    }
+    const value = item[field as keyof Item];
+    return Array.isArray(value) ? value.length > 0 : Boolean(value);
+  });
+  if (fields.length === 0) {
+    return null;
+  }
+  const { sourceHost, retrievedAt } = item.listing ?? {};
+  const retrieved = retrievedAt && formatDateTime(retrievedAt);
+  return (
+    <table className={styles.fieldSources}>
+      <caption>{DETAIL_COPY.fieldSources}</caption>
+      <tbody>
+        {fields.map((field) => (
+          <tr key={field}>
+            <th scope="row">{FIELD_LABELS[field]}</th>
+            <td>
+              {item.fieldSources[field] === "user" ? (
+                DETAIL_COPY.fieldManual
+              ) : (
+                <>
+                  {DETAIL_COPY.fieldImported(sourceHost)}
+                  {retrieved && (
+                    <time className="muted small" dateTime={retrievedAt}>
+                      {DETAIL_COPY.fetchedOn(retrieved)}
+                    </time>
+                  )}
+                </>
+              )}
+            </td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
 
 function describeChange(field: string, change: Revision["changes"][string]) {
   if (field === "created") {

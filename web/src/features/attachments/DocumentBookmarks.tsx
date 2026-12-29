@@ -3,6 +3,7 @@ import { Bookmark as BookmarkIcon, X } from "lucide-react";
 import { attachmentsApi } from "../../api/endpoints";
 import type { Bookmark } from "../../api/types";
 import { errorMessage } from "./useDocuments";
+import { useRetainedItem } from "../trash/retained";
 import styles from "./DocumentViewer.module.css";
 
 const LABEL_MAXIMUM_LENGTH = 120;
@@ -16,14 +17,15 @@ export const BOOKMARK_COPY = {
   goTo: (bookmark: Bookmark) =>
     `Go to page ${bookmark.page}: ${bookmark.label}`,
   remove: (label: string) => `Remove bookmark ${label}`,
-  beyondEnd: (page: number) =>
-    `Page ${page} isn't in this file any more; remove the bookmark or keep it as a note.`,
+  beyondEnd: (page: number) => `Page ${page} is past the end of this PDF.`,
+  beyondPreview: (page: number) => `Download the PDF to view page ${page}.`,
 } as const;
 
 interface DocumentBookmarksProps {
   attachmentId: number;
   currentPage: number;
   pageCount: number;
+  previewPages: number;
   onGoTo: (page: number) => void;
 }
 
@@ -32,8 +34,10 @@ export function DocumentBookmarks({
   attachmentId,
   currentPage,
   pageCount,
+  previewPages,
   onGoTo,
 }: DocumentBookmarksProps) {
+  const readOnly = useRetainedItem();
   const [bookmarks, setBookmarks] = useState<Bookmark[]>([]);
   const [label, setLabel] = useState("");
   const [error, setError] = useState("");
@@ -85,37 +89,43 @@ export function DocumentBookmarks({
       {bookmarks.length > 0 && (
         <ul className={styles.bookmarkList}>
           {bookmarks.map((bookmark) => {
-            const beyondEnd = pageCount > 0 && bookmark.page > pageCount;
+            let reason: string | undefined;
+            if (bookmark.page > pageCount) {
+              reason = BOOKMARK_COPY.beyondEnd(bookmark.page);
+            } else if (bookmark.page > previewPages) {
+              reason = BOOKMARK_COPY.beyondPreview(bookmark.page);
+            }
+            const reasonId = reason
+              ? `bookmark-reason-${bookmark.id}`
+              : undefined;
             return (
               <li key={bookmark.id} className={styles.bookmark}>
                 <button
                   type="button"
                   className={styles.bookmarkJump}
                   onClick={() => onGoTo(bookmark.page)}
-                  disabled={beyondEnd}
+                  disabled={Boolean(reason)}
+                  aria-describedby={reasonId}
                   aria-label={BOOKMARK_COPY.goTo(bookmark)}
-                  title={
-                    beyondEnd
-                      ? BOOKMARK_COPY.beyondEnd(bookmark.page)
-                      : undefined
-                  }
                 >
                   <BookmarkIcon aria-hidden="true" />
                   <span>
                     p.{bookmark.page} {bookmark.label}
                   </span>
                 </button>
-                <button
-                  type="button"
-                  className={styles.bookmarkRemove}
-                  onClick={() => remove(bookmark)}
-                  aria-label={BOOKMARK_COPY.remove(bookmark.label)}
-                >
-                  <X aria-hidden="true" />
-                </button>
-                {beyondEnd && (
-                  <span className="visually-hidden">
-                    {BOOKMARK_COPY.beyondEnd(bookmark.page)}
+                {!readOnly && (
+                  <button
+                    type="button"
+                    className={styles.bookmarkRemove}
+                    onClick={() => remove(bookmark)}
+                    aria-label={BOOKMARK_COPY.remove(bookmark.label)}
+                  >
+                    <X aria-hidden="true" />
+                  </button>
+                )}
+                {reason && (
+                  <span id={reasonId} className={styles.bookmarkReason}>
+                    {reason}
                   </span>
                 )}
               </li>
@@ -123,26 +133,31 @@ export function DocumentBookmarks({
           })}
         </ul>
       )}
-      <form className={styles.bookmarkForm} onSubmit={mark}>
-        <label className="visually-hidden" htmlFor={`bookmark-${attachmentId}`}>
-          {BOOKMARK_COPY.nameLabel}
-        </label>
-        <input
-          id={`bookmark-${attachmentId}`}
-          className={styles.bookmarkInput}
-          value={label}
-          onChange={(event) => setLabel(event.target.value)}
-          placeholder={BOOKMARK_COPY.namePlaceholder}
-          maxLength={LABEL_MAXIMUM_LENGTH}
-        />
-        <button
-          type="submit"
-          className={styles.bookmarkSave}
-          disabled={busy || label.trim() === ""}
-        >
-          {BOOKMARK_COPY.markPage(currentPage)}
-        </button>
-      </form>
+      {!readOnly && (
+        <form className={styles.bookmarkForm} onSubmit={mark}>
+          <label
+            className="visually-hidden"
+            htmlFor={`bookmark-${attachmentId}`}
+          >
+            {BOOKMARK_COPY.nameLabel}
+          </label>
+          <input
+            id={`bookmark-${attachmentId}`}
+            className={styles.bookmarkInput}
+            value={label}
+            onChange={(event) => setLabel(event.target.value)}
+            placeholder={BOOKMARK_COPY.namePlaceholder}
+            maxLength={LABEL_MAXIMUM_LENGTH}
+          />
+          <button
+            type="submit"
+            className={styles.bookmarkSave}
+            disabled={busy || label.trim() === ""}
+          >
+            {BOOKMARK_COPY.markPage(currentPage)}
+          </button>
+        </form>
+      )}
       {error && (
         <p className={styles.bookmarkError} role="alert">
           {error}

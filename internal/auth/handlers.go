@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"math"
@@ -17,6 +18,8 @@ const passkeyBodyLimit = 64 << 10
 
 // errorMessages maps domain errors to stable API codes and plain messages.
 var errorMessages = map[error]*httpapi.Error{
+	errNoSession:             httpapi.ErrUnauthenticated,
+	errFactorStale:           httpapi.ErrReauthenticate,
 	ErrInvalidCredentials:    httpapi.NewError(http.StatusUnauthorized, "invalid_credentials", "That username and password don't match."),
 	ErrInvalidCode:           httpapi.FieldError("code", "invalid_code", "That code didn't work. Check your authenticator and try again."),
 	ErrAlreadyClaimed:        httpapi.NewError(http.StatusGone, "setup_code_used", "This Keeps has already been set up. Sign in instead."),
@@ -169,6 +172,8 @@ func (s *Service) handleSignIn(writer http.ResponseWriter, request *http.Request
 	return nil
 }
 
+var errSecondFactorExpired = httpapi.NewError(http.StatusUnauthorized, "second_factor_expired", "Sign in again.")
+
 func (s *Service) handleSecondFactor(writer http.ResponseWriter, request *http.Request) error {
 	var body struct {
 		Code         string `json:"code"`
@@ -178,10 +183,16 @@ func (s *Service) handleSecondFactor(writer http.ResponseWriter, request *http.R
 		return err
 	}
 	pending, err := s.sessionFromRequest(request)
+	if errors.Is(err, errNoSession) {
+		return errSecondFactorExpired
+	}
 	if err != nil {
-		return httpapi.NewError(http.StatusUnauthorized, "second_factor_expired", "Sign in again.")
+		return err
 	}
 	result, err := s.CompleteSecondFactor(request.Context(), pending, body.Code, body.RecoveryCode, request.UserAgent())
+	if errors.Is(err, errNoSession) {
+		return errSecondFactorExpired
+	}
 	if err != nil {
 		return err
 	}
@@ -244,21 +255,39 @@ func (s *Service) handleListSessions(writer http.ResponseWriter, request *http.R
 	return nil
 }
 
-func pathIdentifier(request *http.Request) (int64, error) {
-	identifier, err := strconv.ParseInt(request.PathValue("id"), 10, 64)
+// Require the exact generation the client selected. A wildcard or an
+// unversioned legacy request could otherwise target a recycled numeric ID.
+func managementTarget(request *http.Request) (int64, string, error) {
+	id, err := strconv.ParseInt(request.PathValue("id"), 10, 64)
 	if err != nil {
-		return 0, httpapi.ErrNotFound
+		return 0, "", httpapi.ErrNotFound
 	}
-	return identifier, nil
+	values := request.Header.Values("If-Match")
+	if len(values) == 0 {
+		return 0, "", httpapi.NewError(http.StatusPreconditionRequired, "generation_required", "Reload Keeps and select the entry again.")
+	}
+	tag := values[0]
+	const quotedLength = 2*16 + 2 // 16 hex-encoded bytes plus quotes
+	if len(values) != 1 || len(tag) != quotedLength || tag[0] != '"' || tag[len(tag)-1] != '"' {
+		return 0, "", httpapi.ErrNotFound
+	}
+	return id, tag[1 : len(tag)-1], nil
+}
+
+func managementError(err error) error {
+	if errors.Is(err, sql.ErrNoRows) {
+		return httpapi.ErrNotFound
+	}
+	return err
 }
 
 func (s *Service) handleRevokeSession(writer http.ResponseWriter, request *http.Request) error {
-	identifier, err := pathIdentifier(request)
+	identifier, generation, err := managementTarget(request)
 	if err != nil {
 		return err
 	}
-	if err := s.RevokeSession(request.Context(), PrincipalFromRequest(request), identifier); err != nil {
-		return err
+	if err := s.RevokeSession(request.Context(), PrincipalFromRequest(request), identifier, generation); err != nil {
+		return managementError(err)
 	}
 	writer.WriteHeader(http.StatusNoContent)
 	return nil
@@ -290,15 +319,30 @@ type identityProof struct {
 }
 
 func (s *Service) handleReauthenticate(writer http.ResponseWriter, request *http.Request) error {
-	var body identityProof
+	var body struct {
+		identityProof
+		ForTOTPDisable bool `json:"forTotpDisable"`
+	}
 	if err := httpapi.DecodeJSON(writer, request, config.MaxJSONBodyBytes, &body); err != nil {
 		return err
 	}
-	if err := s.Reauthenticate(request.Context(), PrincipalFromRequest(request), body.Password, body.Code, body.RecoveryCode); err != nil {
+	if err := s.reauthenticate(request.Context(), PrincipalFromRequest(request), body.Password, body.Code, body.RecoveryCode, body.ForTOTPDisable); err != nil {
 		return err
 	}
 	writer.WriteHeader(http.StatusNoContent)
 	return nil
+}
+
+// Setup uses password. Both replacement forms use newPassword and share
+// the same validation codes and messages without changing the setup errors.
+func replacementPasswordError(err error) error {
+	for _, cause := range []error{ErrPasswordTooShort, ErrPasswordTooLong} {
+		if errors.Is(err, cause) {
+			validation := errorMessages[cause]
+			return httpapi.FieldError("newPassword", validation.Code, validation.Message)
+		}
+	}
+	return err
 }
 
 func (s *Service) handleChangePassword(writer http.ResponseWriter, request *http.Request) error {
@@ -309,16 +353,14 @@ func (s *Service) handleChangePassword(writer http.ResponseWriter, request *http
 	if err := httpapi.DecodeJSON(writer, request, config.MaxJSONBodyBytes, &body); err != nil {
 		return err
 	}
-	err := s.ChangePassword(request.Context(), writer, PrincipalFromRequest(request), body.Password, body.NewPassword, body.Code, body.RecoveryCode, request.UserAgent())
-	if errors.Is(err, ErrPasswordTooShort) {
-		return httpapi.FieldError("newPassword", "password_too_short", errorMessages[ErrPasswordTooShort].Message)
-	}
+	result, err := s.ChangePassword(request.Context(), PrincipalFromRequest(request), body.Password, body.NewPassword, body.Code, body.RecoveryCode, request.UserAgent())
 	if errors.Is(err, ErrInvalidCredentials) {
 		return httpapi.FieldError("password", "invalid_credentials", "Your current password isn't right.")
 	}
 	if err != nil {
-		return err
+		return replacementPasswordError(err)
 	}
+	s.setSessionCookie(writer, result.Token, result.Expires)
 	writer.WriteHeader(http.StatusNoContent)
 	return nil
 }
@@ -332,6 +374,11 @@ func (s *Service) handleTOTPBegin(writer http.ResponseWriter, request *http.Requ
 	return nil
 }
 
+func (s *Service) publishFactorSession(writer http.ResponseWriter, result factorChangeResult) {
+	s.setSessionCookie(writer, result.token, result.expires)
+	writer.Header().Set(csrfHeader, result.csrfToken)
+}
+
 func (s *Service) handleTOTPConfirm(writer http.ResponseWriter, request *http.Request) error {
 	var body struct {
 		Code string `json:"code"`
@@ -339,28 +386,39 @@ func (s *Service) handleTOTPConfirm(writer http.ResponseWriter, request *http.Re
 	if err := httpapi.DecodeJSON(writer, request, config.MaxJSONBodyBytes, &body); err != nil {
 		return err
 	}
-	codes, err := s.ConfirmTOTP(request.Context(), PrincipalFromRequest(request), body.Code)
+	result, err := s.ConfirmTOTP(request.Context(), PrincipalFromRequest(request), body.Code)
 	if err != nil {
 		return err
 	}
-	httpapi.WriteJSON(writer, http.StatusOK, map[string][]string{"recoveryCodes": codes})
+	s.publishFactorSession(writer, result)
+	httpapi.WriteJSON(writer, http.StatusOK, map[string][]string{"recoveryCodes": result.codes})
 	return nil
 }
 
 func (s *Service) handleTOTPDisable(writer http.ResponseWriter, request *http.Request) error {
-	if err := s.DisableTOTP(request.Context(), PrincipalFromRequest(request)); err != nil {
+	var body struct {
+		Code         string `json:"code"`
+		RecoveryCode string `json:"recoveryCode"`
+	}
+	if err := httpapi.DecodeJSON(writer, request, config.MaxJSONBodyBytes, &body); err != nil {
 		return err
 	}
+	result, err := s.DisableTOTP(request.Context(), PrincipalFromRequest(request), body.Code, body.RecoveryCode)
+	if err != nil {
+		return err
+	}
+	s.publishFactorSession(writer, result)
 	writer.WriteHeader(http.StatusNoContent)
 	return nil
 }
 
 func (s *Service) handleRecoveryCodes(writer http.ResponseWriter, request *http.Request) error {
-	codes, err := s.RegenerateRecoveryCodes(request.Context(), PrincipalFromRequest(request))
+	result, err := s.RegenerateRecoveryCodes(request.Context(), PrincipalFromRequest(request))
 	if err != nil {
 		return err
 	}
-	httpapi.WriteJSON(writer, http.StatusOK, map[string][]string{"recoveryCodes": codes})
+	s.publishFactorSession(writer, result)
+	httpapi.WriteJSON(writer, http.StatusOK, map[string][]string{"recoveryCodes": result.codes})
 	return nil
 }
 
@@ -385,7 +443,7 @@ func (s *Service) handlePasskeyRegisterFinish(writer http.ResponseWriter, reques
 }
 
 func (s *Service) handlePasskeyRename(writer http.ResponseWriter, request *http.Request) error {
-	identifier, err := pathIdentifier(request)
+	identifier, generation, err := managementTarget(request)
 	if err != nil {
 		return err
 	}
@@ -395,19 +453,19 @@ func (s *Service) handlePasskeyRename(writer http.ResponseWriter, request *http.
 	if err := httpapi.DecodeJSON(writer, request, config.MaxJSONBodyBytes, &body); err != nil {
 		return err
 	}
-	if err := s.RenamePasskey(request.Context(), PrincipalFromRequest(request), identifier, body.Name); err != nil {
-		return err
+	if err := s.RenamePasskey(request.Context(), PrincipalFromRequest(request), identifier, generation, body.Name); err != nil {
+		return managementError(err)
 	}
 	return s.handleCurrentSession(writer, request)
 }
 
 func (s *Service) handlePasskeyRemove(writer http.ResponseWriter, request *http.Request) error {
-	identifier, err := pathIdentifier(request)
+	identifier, generation, err := managementTarget(request)
 	if err != nil {
 		return err
 	}
-	if err := s.RemovePasskey(request.Context(), PrincipalFromRequest(request), identifier); err != nil {
-		return httpapi.ErrNotFound
+	if err := s.RemovePasskey(request.Context(), PrincipalFromRequest(request), identifier, generation); err != nil {
+		return managementError(err)
 	}
 	return s.handleCurrentSession(writer, request)
 }

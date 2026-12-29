@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"filippo.io/age"
@@ -132,11 +133,11 @@ func backupCommand(arguments []string) error {
 		return err
 	}
 	ctx := context.Background()
-	application, err := openApplication(ctx)
+	application, closeApplication, err := openOnlineApplication(ctx)
 	if err != nil {
 		return err
 	}
-	defer application.Close()
+	defer closeApplication()
 
 	path := *output
 	if path == "" {
@@ -185,6 +186,25 @@ func printMissing(manifest backup.Manifest) {
 	}
 }
 
+// Verification can run offline, without an origin, live database or server.
+// Honour an explicit TMPDIR first, including a mounted scratch volume.
+func verificationScratchDirectory() string {
+	if data := os.Getenv(config.EnvironmentDataDirectory); os.Getenv("TMPDIR") == "" && data != "" {
+		return data
+	}
+	return os.TempDir()
+}
+
+func verificationError(scratch string, err error) error {
+	if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) {
+		return fmt.Errorf("not enough space for verification scratch files in %s. Free space for the extracted database or set TMPDIR to a larger writable directory: %w", scratch, err)
+	}
+	if errors.Is(err, backup.ErrDestination) {
+		return fmt.Errorf("verification could not finish using scratch directory %s. Check permissions or set TMPDIR to a writable directory: %w", scratch, err)
+	}
+	return fmt.Errorf("backup is NOT usable: %w", err)
+}
+
 func verifyBackupCommand(arguments []string) error {
 	flags := flag.NewFlagSet("verify-backup", flag.ContinueOnError)
 	secrets := addSecretFlags(flags, false)
@@ -201,9 +221,10 @@ func verifyBackupCommand(arguments []string) error {
 		return err
 	}
 	defer file.Close()
-	manifest, err := backup.Verify(context.Background(), file, identity, os.TempDir())
+	scratch := verificationScratchDirectory()
+	manifest, err := backup.Verify(context.Background(), file, identity, scratch)
 	if err != nil {
-		return fmt.Errorf("backup is NOT usable: %w", err)
+		return verificationError(scratch, err)
 	}
 	if !manifest.Complete() {
 		fmt.Printf("Backup usable but INCOMPLETE: created %s by Keeps %s, schema %d, %d files, all checksums match.\n", manifest.CreatedAt, manifest.AppVersion, manifest.SchemaVersion, len(manifest.Files))
@@ -232,6 +253,11 @@ func restoreCommand(arguments []string) error {
 		return err
 	}
 	defer release()
+	unlockVolume, err := server.AcquireRestoreLock(configuration.DataDirectory)
+	if err != nil {
+		return err
+	}
+	defer unlockVolume()
 	identity, err := secrets.identity()
 	if err != nil {
 		return err
@@ -258,30 +284,82 @@ func restoreCommand(arguments []string) error {
 	}
 	rollback, err := backup.Swap(configuration.DataDirectory, staging)
 	if err != nil {
+		if rollback != "" {
+			// Swap reversed the moves. Check the live installation before
+			// discarding either the marker or the remaining staged files.
+			result := checkRollback(ctx, configuration, rollback, err)
+			if backup.CheckRecovery(configuration.DataDirectory) == nil {
+				os.RemoveAll(staging)
+			}
+			return result
+		}
+		if pending := backup.CheckRecovery(configuration.DataDirectory); pending != nil {
+			return errors.Join(err, pending)
+		}
+		os.RemoveAll(staging)
 		return err
 	}
-	application, err := server.Open(ctx, configuration)
+	// Keep the instance lock through finalization and any checked rollback.
+	// SQLite must release the restored database before Undo moves files.
+	application, err := server.OpenForRestore(ctx, configuration, rollback)
 	if err != nil {
-		if undoErr := backup.Undo(configuration.DataDirectory, rollback); undoErr != nil {
-			return fmt.Errorf("restored data could not be opened (%w), and putting the previous data back also failed (%v). Do not start Keeps. The previous data is kept in %s; see docs/recovery.md", err, undoErr, rollback)
-		}
-		previous, openErr := server.Open(ctx, configuration)
-		if openErr != nil {
-			return fmt.Errorf("restored data could not be opened (%w). The previous data was moved back but does not open either (%v); a copy is kept in %s. See docs/recovery.md", err, openErr, rollback)
-		}
-		previous.Close()
-		backup.DiscardRollback(rollback)
-		return fmt.Errorf("restored data could not be opened, previous data put back and checked: %w", err)
+		return rollbackRestore(ctx, configuration, rollback, fmt.Errorf("opening restored data: %w", err))
 	}
-	defer application.Close()
-	if err := application.FinishRestore(ctx); err != nil {
-		return err
+	finishErr := application.FinishRestore(ctx)
+	if closeErr := application.Close(); closeErr != nil {
+		return manualRecovery(configuration.DataDirectory, rollback, errors.Join(finishErr, fmt.Errorf("closing restored database: %w", closeErr)))
 	}
-	fmt.Printf("Restored backup from %s (%d files). Everyone has been signed out.\nPrevious data kept in %s; delete it once you have checked the restore.\n", manifest.CreatedAt, len(manifest.Files), rollback)
+	if finishErr != nil {
+		return rollbackRestore(ctx, configuration, rollback, fmt.Errorf("finalizing restored data: %w", finishErr))
+	}
+	if err := backup.CompleteRestore(configuration.DataDirectory, rollback); err != nil {
+		return manualRecovery(configuration.DataDirectory, rollback, err)
+	}
+	fmt.Printf("Restored backup from %s (%d files). Everyone has been signed out.\nRollback directory: %s\nKeep it until you have checked the restore.\n", manifest.CreatedAt, len(manifest.Files), rollback)
 	if !manifest.Complete() {
 		printMissing(manifest)
 	}
 	return nil
+}
+
+// rollbackRestore runs only after a completed swap. On a fresh volume the
+// rollback directory contains empty keys/ and blobs/ created before staging.
+// Undo would move those over the restored files even without a previous DB.
+func rollbackRestore(ctx context.Context, configuration config.Configuration, rollback string, cause error) error {
+	data := configuration.DataDirectory
+	if _, err := os.Lstat(filepath.Join(rollback, config.DatabaseFileName)); errors.Is(err, os.ErrNotExist) {
+		return manualRecovery(data, rollback, fmt.Errorf("%w. There is no previous database. The restored files remain in place", cause))
+	}
+	if err := backup.Undo(data, rollback); err != nil {
+		return manualRecovery(data, rollback, fmt.Errorf("%w. Putting the previous data back failed: %w", cause, err))
+	}
+	return checkRollback(ctx, configuration, rollback, cause)
+}
+
+func checkRollback(ctx context.Context, configuration config.Configuration, rollback string, cause error) error {
+	data := configuration.DataDirectory
+	previous, err := server.OpenForRestore(ctx, configuration, rollback)
+	if err != nil {
+		return manualRecovery(data, rollback, fmt.Errorf("%w. Could not open the live data after reversing the moves: %w", cause, err))
+	}
+	if err := previous.Close(); err != nil {
+		return manualRecovery(data, rollback, fmt.Errorf("%w. Closing the previous database failed: %w", cause, err))
+	}
+	if err := backup.CompleteRestore(data, rollback); err != nil {
+		return manualRecovery(data, rollback, errors.Join(cause, err))
+	}
+	if err := backup.DiscardRollback(rollback); err != nil {
+		return fmt.Errorf("restore failed, previous data put back and checked: %w. Could not remove %s: %w", cause, rollback, err)
+	}
+	return fmt.Errorf("restore failed, previous data put back and checked: %w", cause)
+}
+
+func manualRecovery(data, rollback string, cause error) error {
+	message := fmt.Errorf("restore failed: %w. Do not start Keeps. Preserve the entire data volume and the original backup", cause)
+	if pending := backup.CheckRecovery(data); pending != nil {
+		return errors.Join(message, pending)
+	}
+	return fmt.Errorf("%w. Check the data directory %s and rollback directory %s. See docs/recovery.md", message, data, rollback)
 }
 
 func instanceFingerprint(configuration config.Configuration) (string, error) {

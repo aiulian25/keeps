@@ -89,6 +89,8 @@ export function useItem(itemId: number) {
         .then((next) => {
           setItem(next);
           setStatus("ready");
+          setError("");
+          return next;
         })
         .catch((caught: unknown) => {
           setError(errorMessage(caught));
@@ -97,10 +99,11 @@ export function useItem(itemId: number) {
             caught.status === STATUS_NOT_FOUND
           ) {
             setStatus("missing");
-            return;
+            return null;
           }
           // A failed reload keeps showing what was already loaded.
           setStatus((previous) => (previous === "ready" ? "ready" : "failed"));
+          return null;
         }),
     [itemId],
   );

@@ -41,6 +41,14 @@ type Written struct {
 	SHA256 string
 }
 
+// AttachmentToken identifies one upload across draft reloads. The random
+// storage key survives a rename and changes on every upload, even for
+// identical bytes. Keep the private storage location out of API responses.
+func AttachmentToken(key string) string {
+	sum := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(sum[:])
+}
+
 func New(root string, temporary string) (*Store, error) {
 	for _, directory := range []string{root, temporary} {
 		if err := os.MkdirAll(directory, directoryMode); err != nil {

@@ -4,6 +4,7 @@ export const IMPORT_COPY = {
   cancel: "Cancel",
   addManuallyInstead: "Add manually instead",
   reviewTitle: "Review item",
+  unknownSeller: "Unknown seller",
   variantLegend: "Which one did you buy?",
   listingPrice: "Listing price",
   listingPriceHint: "The shop's current price, not what you paid",
@@ -49,9 +50,9 @@ export const PROBLEM_COPY: Record<string, ProblemText> = {
       "The shop refused the request. Add the item yourself — your link is kept.",
   },
   timeout: {
-    title: "The site took too long to answer",
+    title: "The import timed out",
     reason:
-      "The shop didn't reply in time. Try again, or add the item yourself.",
+      "Keeps couldn't finish getting the details in time. Try again or add the item yourself.",
   },
   not_found: {
     title: "That page wasn't found",

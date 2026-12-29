@@ -42,6 +42,7 @@ func NewService(database *store.Store, configuration config.Configuration, keys 
 
 // Principal is the signed-in user attached to a request.
 type Principal struct {
+	tokenHash         []byte
 	UserID            int64
 	HouseholdID       int64
 	SessionID         int64

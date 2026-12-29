@@ -28,7 +28,7 @@ var (
 
 const itemColumns = `i.id, i.name, i.description, i.quantity, i.brand, i.model, i.serial_number, i.notes,
 	coalesce(p.seller, ''), coalesce(p.order_reference, ''), i.paid_unit_minor, coalesce(i.paid_currency, ''),
-	coalesce(p.purchased_on, ''), coalesce(p.purchased_precision, ''), coalesce(i.purchase_id, 0),
+	coalesce(p.purchased_on, ''), coalesce(p.purchased_precision, ''), coalesce(p.id, 0), coalesce(p.created_at, ''),
 	coalesce(r.id, 0), coalesce(r.name, ''), coalesce(c.id, 0), coalesce(c.name, ''),
 	coalesce(i.primary_photo_id, 0), i.source_url, i.revision, i.created_at, i.updated_at, coalesce(i.deleted_at, ''),
 	i.condition, coalesce(i.warranty_until, ''), i.measurements_json`
@@ -67,7 +67,7 @@ func loadItem(ctx context.Context, database querier, householdID int64, itemID i
 	err := database.QueryRowContext(ctx, `SELECT `+itemColumns+itemJoins+` WHERE i.id = ? AND i.household_id = ?`, itemID, householdID).Scan(
 		&item.ID, &item.Name, &item.Description, &item.Quantity, &item.Brand, &item.Model, &item.SerialNumber, &item.Notes,
 		&item.Seller, &item.OrderReference, &paidMinor, &paidCurrency, &purchasedOn, &precision, &item.PurchaseID,
-		&roomID, &roomName, &categoryID, &categoryName, &item.PrimaryPhotoID, &item.SourceURL, &item.Revision,
+		&item.PurchaseCreatedAt, &roomID, &roomName, &categoryID, &categoryName, &item.PrimaryPhotoID, &item.SourceURL, &item.Revision,
 		&item.CreatedAt, &item.UpdatedAt, &item.DeletedAt, &item.Condition, &item.WarrantyUntil, &measurements)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Item{}, errItemNotFound
@@ -192,16 +192,13 @@ func loadProvenance(ctx context.Context, database querier, itemID int64) (map[st
 // Editing an item's own purchase replaces its facts, for every item sharing
 // it. Joining another purchase only fills in what the new item states: blank
 // fields never clear the facts the purchase already holds.
-func writePurchase(ctx context.Context, transaction *sql.Tx, householdID int64, currentPurchaseID int64, values normalised) (int64, bool, error) {
+func writePurchase(ctx context.Context, transaction *sql.Tx, householdID, itemID, currentPurchaseID int64, values normalised) (int64, bool, error) {
 	purchaseID := currentPurchaseID
 	joining := values.PurchaseID != 0 && values.PurchaseID != currentPurchaseID
 	if values.PurchaseID != 0 {
-		var owner int64
-		err := transaction.QueryRowContext(ctx, `SELECT household_id FROM purchases WHERE id = ?`, values.PurchaseID).Scan(&owner)
-		if err != nil || owner != householdID {
-			return 0, false, errPurchaseNotFound
-		}
 		purchaseID = values.PurchaseID
+	} else if values.PurchaseCreatedAt != "" {
+		return 0, false, errPurchaseNotFound
 	}
 
 	if purchaseID == 0 && !values.hasPurchaseDetails() {
@@ -220,10 +217,20 @@ func writePurchase(ctx context.Context, transaction *sql.Tx, householdID int64, 
 	}
 
 	var stored purchaseRecord
-	err := transaction.QueryRowContext(ctx, `SELECT seller, order_reference, coalesce(purchased_on, ''), coalesce(purchased_precision, '') FROM purchases WHERE id = ?`, purchaseID).
-		Scan(&stored.seller, &stored.orderReference, &stored.date, &stored.precision)
+	var createdAt string
+	err := transaction.QueryRowContext(ctx, `SELECT seller, order_reference, coalesce(purchased_on, ''), coalesce(purchased_precision, ''), created_at
+		FROM purchases WHERE id = ? AND household_id = ?`, purchaseID, householdID).
+		Scan(&stored.seller, &stored.orderReference, &stored.date, &stored.precision, &createdAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, errPurchaseNotFound
+	}
 	if err != nil {
 		return 0, false, err
+	}
+	// SQLite can reuse the number of a purged purchase. New drafts carry
+	// its creation time as well. Existing ID-only clients still work.
+	if values.PurchaseCreatedAt != "" && values.PurchaseCreatedAt != createdAt {
+		return 0, false, errPurchaseNotFound
 	}
 	wanted := purchaseRecord{seller: values.Seller, orderReference: values.OrderReference, date: values.purchasedOn, precision: values.precision}
 	if joining {
@@ -234,6 +241,15 @@ func writePurchase(ctx context.Context, transaction *sql.Tx, householdID int64, 
 	}
 	_, err = transaction.ExecContext(ctx, `UPDATE purchases SET seller = ?, order_reference = ?, purchased_on = ?, purchased_precision = ? WHERE id = ?`,
 		wanted.seller, wanted.orderReference, nullableText(wanted.date), nullableText(wanted.precision), purchaseID)
+	if err == nil && stored.seller != wanted.seller {
+		// The edited or newly imported item records its own sources. Every
+		// sibling, including one in the trash, now has a user change to its
+		// seller. Its own listing no longer explains that value.
+		_, err = transaction.ExecContext(ctx, `INSERT INTO field_provenance (item_id, field, source_kind, snapshot_id, recorded_at)
+			SELECT id, 'seller', ?, NULL, ? FROM items WHERE household_id = ? AND purchase_id = ? AND id != ?
+			ON CONFLICT(item_id, field) DO UPDATE SET source_kind = excluded.source_kind, snapshot_id = NULL, recorded_at = excluded.recorded_at`,
+			sourceUser, store.Now(), householdID, purchaseID, itemID)
+	}
 	return purchaseID, true, err
 }
 
@@ -262,6 +278,16 @@ func (stored purchaseRecord) filledFrom(stated purchaseRecord) purchaseRecord {
 // silently putting the old facts back.
 func touchSiblings(ctx context.Context, transaction *sql.Tx, purchaseID int64, itemID int64) error {
 	_, err := transaction.ExecContext(ctx, `UPDATE items SET revision = revision + 1, updated_at = ? WHERE purchase_id = ? AND id != ?`, store.Now(), purchaseID, itemID)
+	return err
+}
+
+// Seller is the only shared purchase field in the full-text index. Updating
+// that column lets FTS5 refresh the terms without rebuilding each item's groups
+// and unit text. The joining item gets its own full index entry after save.
+func refreshSiblingSellers(ctx context.Context, transaction *sql.Tx, purchaseID, itemID int64, seller string) error {
+	_, err := transaction.ExecContext(ctx, `UPDATE items_search SET seller = ?1
+		WHERE rowid IN (SELECT id FROM items WHERE purchase_id = ?2 AND id != ?3 AND deleted_at IS NULL)
+		AND seller IS NOT ?1`, seller, purchaseID, itemID)
 	return err
 }
 

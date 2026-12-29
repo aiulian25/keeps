@@ -2,8 +2,9 @@ export const UPLOAD_COPY = {
   linking: "Adding to the item…",
   linkFailed:
     "Uploaded, but not added to this item yet. Retry adds the same file without uploading it again.",
-  refreshFailed:
-    "The file was added, but the list couldn't be refreshed. Reload the page to see it.",
+  linked: "Linked to the item",
+  refreshFiles: "Refresh files",
+  refreshFailed: "File linked, but the list couldn't be refreshed.",
   addPhoto: "Add a photo",
   addYourPhotos: "Add your own photos",
   addInvoice: "Add an invoice",
@@ -17,6 +18,11 @@ export const UPLOAD_COPY = {
   uploadOtherDocument: "Upload manual or other document",
   uploadInvoice: "Upload invoice",
   uploading: "Uploading",
+  checking: "Checking file…",
+  checkFailed: "Couldn’t check this file. Retry or remove it.",
+  unavailable:
+    "This file is no longer available. Remove it and choose it again.",
+  resolveFailures: "Retry or remove the files that failed before continuing.",
   failed: "Upload failed",
   cancelUpload: (name: string) => `Cancel upload of ${name}`,
   removeFile: (name: string) => `Remove ${name}`,

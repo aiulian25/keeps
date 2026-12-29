@@ -51,6 +51,8 @@ That's it. Nothing else needs configuring: Keeps generates its own secrets.
 
 **Client IP addresses.** Keeps ignores `X-Forwarded-For` by default. If you want per-client rate limiting behind your proxy, set `KEEPS_TRUSTED_PROXIES` to the proxy's address, for example `KEEPS_TRUSTED_PROXIES=127.0.0.1`.
 
+**Sign-in delays.** Keeps counts failed password attempts separately by username and client address. A fifth failure starts a one-second delay. Further failures double the delay up to five minutes. Each counter resets after 15 minutes without another failure following the end of its delay. A correct password clears that username’s counter. Anyone sharing the same client address still shares its delay.
+
 ## B. Keeps with Caddy (automatic HTTPS)
 
 Use the files in `deploy/proxy/`. Caddy is an extra container: it obtains a certificate for your domain and forwards to Keeps.
@@ -71,11 +73,15 @@ Renew certificates by replacing the files, then run `docker compose restart keep
 
 ## Passkeys and addresses
 
-Passkeys belong to the hostname in `APP_ORIGIN`.
+Set `APP_ORIGIN` to the browser origin only, without a path, trailing slash, query or fragment. Use a lowercase ASCII hostname. For an internationalized hostname, use its ASCII (Punycode) spelling. Keeps stops at startup and shows the corrected setting for a mixed-case or internationalized hostname so you can review the passkey identifier before changing it.
+
+Keeps treats `https://keeps.example.com:443` as `https://keeps.example.com`. Keep a nondefault port such as `:8443` in the setting. In development only, `KEEPS_DEV_LOOPBACK=1` permits `http://localhost` and its default port 80 is omitted. An IPv6 address needs brackets, as in `https://[2001:db8::1]:8443`.
+
+Passkeys belong to the hostname in `APP_ORIGIN`. Removing a default port leaves that identifier unchanged.
 
 - They work at `https://keeps.example.com`.
-- They do not work at `http://192.168.10.10` or any plain-HTTP address.
-- Changing the hostname later makes existing passkeys stop working. Your password and authenticator still work, and you can add passkeys again.
+- Keeps disables passkeys on IP addresses, including HTTPS. The only HTTP exception for passkeys is development on `localhost`.
+- Before changing the hostname or correcting a previous passkey identifier, verify password access and any required second factor. A different relying party ID requires enrolling passkeys again. Keep the old deployment available during that transition if needed.
 
 ## Storage
 
@@ -107,19 +113,29 @@ docker compose run --rm keeps backup --recipient age1yourpublickey...
 
 The file appears in `/data/backups` inside the volume. **Copy it to another machine or disk**: a backup on the same disk does not survive a disk failure. For example, a daily systemd timer or cron job could run the command above, then copy the newest file elsewhere with `rsync`.
 
-To check a backup:
+To check a backup, replace `example.keeps.age` with your backup's filename.
 
 ```bash
-docker compose run --rm -T keeps verify-backup /data/backups/<file>.keeps.age --passphrase-stdin < passphrase.txt
+docker compose run --rm -T keeps verify-backup /data/backups/example.keeps.age --passphrase-stdin < passphrase.txt
 ```
 
 Use `--identity-file` instead if the backup was made with a key.
 
-`verify-backup` checks the backup the way a restore would: every file against the backup's checksums, the database's integrity, and every photo and document the database refers to. It writes only the backup's database to a private temporary folder (in `$TMPDIR`, or `/tmp`) and always deletes it. It exits with an error for a wrong passphrase, a damaged backup, or a backup with missing or damaged files.
+`verify-backup` checks every file against the backup's checksums, the database's integrity, and every photo and document the database refers to. It exits with an error for a wrong passphrase, a damaged backup, or a backup with missing or damaged files.
+
+**Space for verification.** All three Compose recipes default to `TMPDIR=/data`. Allow free space on that local volume for the **extracted database** plus SQLite working space for each concurrent check. Keeps streams the attachments and extracts only the database into a private `keeps-verify-*` directory. It removes that directory on success or failure. Restore uses its own `/data/restore-staging` directory.
+
+If your shell or `.env` specifies `TMPDIR`, it must point to a writable directory **inside the container**. To force the default or use an older Compose file, add `-e TMPDIR=/data` before `keeps` in the verification command. The container's `/tmp` holds only 64 MiB.
+
+For a larger scratch disk, prepare a private local folder writable by user 74532, then add `-v /srv/keeps-scratch:/scratch -e TMPDIR=/scratch` before `keeps`. If space runs out, free space or select a larger folder and check the same backup again. An older image can report a full temporary directory as `backup_damaged`.
+
+When running the updated CLI directly, an explicit `TMPDIR` takes priority over `KEEPS_DATA_DIR`. If neither is set, verification uses the system temporary directory.
 
 `backup` and `verify-backup` say **complete** only when every referenced photo and document is in the file, and every original matches the size and SHA-256 recorded when it was uploaded. If some were missing from storage or damaged, they still keep or check the backup, list the missing files, and exit with an error, so a scheduled job notices.
 
-Backups and exports from the app are written completely on the server before the download starts. They need free space in the data volume roughly the size of the backup, and the prepared file is removed as soon as it is downloaded or after 15 minutes.
+**Backup limits.** Creating, verifying and restoring a backup use the same limits. The database, instance key, stored files and manifest together can contain up to 200 GiB across at most 1,000,000 entries. The manifest itself can be up to 64 MiB, each stored file up to 20 MiB, and the instance key must be exactly 32 bytes. A backup outside these limits cannot be used, even if you accept missing files.
+
+Backups and exports from the app are written completely on the server before the download starts. They need free space in the data volume roughly the size of the backup, and each link expires 15 minutes after preparation finishes. Keeps removes the file when the transfer ends, even if it runs past expiry. While the server runs, it sweeps unused expired files within one additional minute. Startup and resume after restore also sweep abandoned files. Keeps logs cleanup failures and retries on the next sweep.
 
 ## Network hardening (recommended)
 

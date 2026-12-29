@@ -1,7 +1,6 @@
 import { Navigate, useLocation, useNavigate, useParams } from "react-router";
 import { importsApi } from "../../api/endpoints";
 import type { ImportDraft } from "../../api/types";
-import type { ItemInput } from "../../api/types";
 import { ROUTES } from "../../constants/routes";
 import type { AddItemState, ManualItemState } from "../add/manualState";
 import { candidatesOf, fieldsFromCandidate } from "./candidateInput";
@@ -33,11 +32,12 @@ function ImportFlow({ importId }: { importId: string }) {
   // Going back to Add item keeps the link and the room it was started from.
   const backToAdd: AddItemState = { url: sourceUrl, room };
 
-  const goManual = (focusInvoice: boolean, fields?: Partial<ItemInput>) => {
+  const goManual = (focusInvoice: boolean, handoff: ManualItemState = {}) => {
     const state: ManualItemState = {
+      ...handoff,
       url: sourceUrl || undefined,
       focusInvoice,
-      fields: { room, ...fields },
+      fields: { room, ...handoff.fields },
     };
     navigate(ROUTES.addManual, { state });
   };
@@ -58,7 +58,7 @@ function ImportFlow({ importId }: { importId: string }) {
       <ReviewImport
         draft={draft}
         room={room}
-        onAddManually={(fields) => goManual(false, fields)}
+        onAddManually={(handoff) => goManual(false, handoff)}
       />
     );
   }
@@ -82,8 +82,8 @@ function ImportFlow({ importId }: { importId: string }) {
   }
 
   const partialFields = partialFieldsOf(draft);
-  const addManually = () => goManual(false, partialFields);
-  const uploadReceipt = () => goManual(true, partialFields);
+  const addManually = () => goManual(false, { fields: partialFields });
+  const uploadReceipt = () => goManual(true, { fields: partialFields });
   // Not known to have ended: look at the same job again instead of starting
   // another, which would fetch the shop page a second time.
   const mayStillRun = !failed && !expired;

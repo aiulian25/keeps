@@ -17,6 +17,7 @@ import (
 
 	"github.com/aiulian25/keeps/internal/attachments"
 	"github.com/aiulian25/keeps/internal/auth"
+	"github.com/aiulian25/keeps/internal/backup"
 	"github.com/aiulian25/keeps/internal/blob"
 	"github.com/aiulian25/keeps/internal/config"
 	"github.com/aiulian25/keeps/internal/httpapi"
@@ -72,6 +73,25 @@ type ReferenceChecker interface {
 
 // Open prepares /data and opens the store, keys and authentication.
 func Open(ctx context.Context, configuration config.Configuration) (*Application, error) {
+	if err := backup.CheckRecovery(configuration.DataDirectory); err != nil {
+		return nil, err
+	}
+	return openApplication(ctx, configuration)
+}
+
+// OpenForRestore is for the stopped-server CLI holding the restore lock.
+// Never bootstrap a missing database or key when checking either generation.
+func OpenForRestore(ctx context.Context, configuration config.Configuration, rollback string) (*Application, error) {
+	if err := backup.CheckRestoreOwner(configuration.DataDirectory, rollback); err != nil {
+		return nil, err
+	}
+	if err := backup.CheckRestoreFiles(configuration.DataDirectory); err != nil {
+		return nil, err
+	}
+	return openApplication(ctx, configuration)
+}
+
+func openApplication(ctx context.Context, configuration config.Configuration) (*Application, error) {
 	if err := prepareDataDirectory(configuration); err != nil {
 		return nil, err
 	}
@@ -191,7 +211,7 @@ func (a *Application) Run(ctx context.Context) error {
 	}
 
 	backgroundContext, stopBackground := context.WithCancel(context.Background())
-	defer stopBackground()
+	defer func() { stopBackground(); a.pauseBackground() }()
 	a.startBackground(backgroundContext)
 
 	server := &http.Server{
@@ -218,8 +238,6 @@ func (a *Application) Run(ctx context.Context) error {
 	shutdownContext, cancel := context.WithTimeout(context.Background(), config.ShutdownGrace)
 	defer cancel()
 	shutdownErr := server.Shutdown(shutdownContext)
-	stopBackground()
-	a.pauseBackground()
 	return shutdownErr
 }
 
@@ -272,7 +290,13 @@ func (a *Application) resumeBackground() {
 func (a *Application) startWorkersLocked() {
 	ctx, cancel := context.WithCancel(a.backgroundParent)
 	a.stopWorkers = cancel
-	a.background.Add(1)
+	directory := a.temporaryDirectory()
+	a.downloads.removeExpired(directory)
+	a.background.Add(2)
+	go func() {
+		defer a.background.Done()
+		a.downloads.run(ctx, directory)
+	}()
 	go func() {
 		defer a.background.Done()
 		a.maintenanceLoop(ctx)

@@ -1,5 +1,5 @@
-import { useCallback, useRef, useState } from "react";
-import { ApiError } from "../../api/client";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ApiError, STATUS_NOT_FOUND } from "../../api/client";
 import { attachmentsApi } from "../../api/endpoints";
 import type { Attachment, AttachmentKind } from "../../api/types";
 import { MAXIMUM_UPLOAD_BYTES } from "../../constants/limits";
@@ -10,8 +10,17 @@ export interface Upload {
   file: File;
   kind: AttachmentKind;
   progress: number;
-  /** "linking": uploaded, being added to the item; "linkFailed": uploaded, not added yet. */
-  status: "uploading" | "linking" | "done" | "failed" | "linkFailed";
+  /** "done" stays staged for a form. "linked" is committed and awaiting the item list. */
+  status:
+    | "uploading"
+    | "linking"
+    | "linked"
+    | "done"
+    | "failed"
+    | "linkFailed"
+    | "checking"
+    | "checkFailed"
+    | "unavailable";
   error?: string;
   attachment?: Attachment;
 }
@@ -27,9 +36,37 @@ function restoredUpload(attachment: Attachment): Upload {
     file: new File([], attachment.filename),
     kind: attachment.kind,
     progress: 1,
-    status: "done",
+    status: attachment.token ? "checking" : "unavailable",
+    error: attachment.token ? undefined : UPLOAD_COPY.unavailable,
     attachment,
   };
+}
+
+async function checkAttachment(
+  original: Attachment,
+  signal?: AbortSignal,
+): Promise<Partial<Upload>> {
+  try {
+    const current = await attachmentsApi.metadata(original.id, signal);
+    if (
+      current.id === original.id &&
+      current.kind === original.kind &&
+      current.token === original.token
+    ) {
+      return {
+        status: "done",
+        attachment: current,
+        file: new File([], current.filename),
+        error: undefined,
+      };
+    }
+  } catch (error) {
+    if (!(error instanceof ApiError && error.status === STATUS_NOT_FOUND)) {
+      return { status: "checkFailed", error: UPLOAD_COPY.checkFailed };
+    }
+  }
+  // Keep the original row removable. Never adopt a replacement's token.
+  return { status: "unavailable", error: UPLOAD_COPY.unavailable };
 }
 
 /**
@@ -37,24 +74,53 @@ function restoredUpload(attachment: Attachment): Upload {
  * so a failed upload never loses the typed details and can be retried alone.
  * When `onUploaded` adds the file to an item, the upload is done only once
  * that has worked too; if it fails, Retry adds the same uploaded file again
- * instead of uploading it a second time. `restored` lists files uploaded
- * before a refresh, shown as done.
+ * instead of uploading it a second time. A carried or restored file must
+ * still match its saved token before we show its preview or allow saving.
  */
 export function useUploads(
   onUploaded?: (attachment: Attachment) => unknown,
   restored: Attachment[] = [],
 ) {
-  const [uploads, setUploads] = useState<Upload[]>(() =>
-    restored.map(restoredUpload),
-  );
+  const [initial] = useState(() => restored.map(restoredUpload));
+  const [uploads, setUploads] = useState<Upload[]>(initial);
   const controllers = useRef(new Map<string, AbortController>());
 
-  const update = (key: string, change: Partial<Upload>) =>
-    setUploads((current) =>
-      current.map((upload) =>
-        upload.key === key ? { ...upload, ...change } : upload,
+  const update = useCallback(
+    (key: string, change: Partial<Upload>) =>
+      setUploads((current) =>
+        current.map((upload) =>
+          upload.key === key ? { ...upload, ...change } : upload,
+        ),
       ),
-    );
+    [],
+  );
+
+  const check = useCallback(
+    (upload: Upload, signal?: AbortSignal) => {
+      const original = upload.attachment;
+      if (!original?.token) return;
+      checkAttachment(original, signal).then((change) => {
+        if (!signal?.aborted) update(upload.key, change);
+      });
+    },
+    [update],
+  );
+
+  useEffect(() => {
+    const controller = new AbortController();
+    for (const upload of initial) {
+      if (upload.status === "checking") check(upload, controller.signal);
+    }
+    return () => controller.abort();
+  }, [initial, check]);
+
+  const recheck = useCallback(
+    (upload: Upload) => {
+      update(upload.key, { status: "checking", error: undefined });
+      check(upload);
+    },
+    [check, update],
+  );
 
   /** Adds an uploaded file to its item, if there is one, before calling it done. */
   const finish = useCallback(
@@ -65,7 +131,9 @@ export function useUploads(
       }
       update(key, { status: "linking", error: undefined });
       return Promise.resolve(onUploaded(attachment))
-        .then(() => update(key, { status: "done" }))
+        .then((result) =>
+          update(key, { status: result === "linked" ? "linked" : "done" }),
+        )
         .catch((error: unknown) =>
           update(key, {
             status: "linkFailed",
@@ -73,7 +141,7 @@ export function useUploads(
           }),
         );
     },
-    [onUploaded],
+    [onUploaded, update],
   );
 
   const start = useCallback(
@@ -106,6 +174,11 @@ export function useUploads(
           controller.signal,
         )
         .then((attachment) => {
+          if (controller.signal.aborted) return;
+          if (!onUploaded && !attachment.token) {
+            update(key, { status: "failed", error: UPLOAD_COPY.failed });
+            return;
+          }
           update(key, { progress: 1, attachment });
           return finish(key, attachment);
         })
@@ -125,7 +198,7 @@ export function useUploads(
         })
         .finally(() => controllers.current.delete(key));
     },
-    [finish],
+    [finish, onUploaded, update],
   );
 
   const add = useCallback(
@@ -135,13 +208,17 @@ export function useUploads(
   );
   const retry = useCallback(
     (upload: Upload) => {
+      if (upload.status === "checkFailed") {
+        recheck(upload);
+        return;
+      }
       if (upload.status === "linkFailed" && upload.attachment) {
         finish(upload.key, upload.attachment);
         return;
       }
       start(upload.file, upload.kind, upload.key);
     },
-    [start, finish],
+    [start, finish, recheck],
   );
   const remove = useCallback((key: string) => {
     controllers.current.get(key)?.abort();
@@ -149,11 +226,30 @@ export function useUploads(
   }, []);
   const clear = useCallback(() => setUploads([]), []);
 
-  const attachmentIds = uploads.flatMap((upload) =>
-    upload.status === "done" && upload.attachment ? [upload.attachment.id] : [],
+  const completed = uploads.flatMap((upload) =>
+    upload.status === "done" && upload.attachment ? [upload.attachment] : [],
   );
   const busy = uploads.some(
-    (upload) => upload.status === "uploading" || upload.status === "linking",
+    (upload) =>
+      upload.status === "uploading" ||
+      upload.status === "linking" ||
+      upload.status === "checking",
   );
-  return { uploads, add, retry, remove, clear, attachmentIds, busy };
+  const ready = completed.length === uploads.length;
+  const checkCompleted = () => {
+    for (const upload of uploads) {
+      if (upload.status === "done") recheck(upload);
+    }
+  };
+  return {
+    uploads,
+    add,
+    retry,
+    remove,
+    clear,
+    completed,
+    busy,
+    ready,
+    checkCompleted,
+  };
 }

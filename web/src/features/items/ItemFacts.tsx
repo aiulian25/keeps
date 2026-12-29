@@ -35,6 +35,7 @@ import {
 const DATE_LENGTH = 10;
 import { DETAIL_COPY } from "./itemsCopy";
 import { LongText } from "./LongText";
+import { useRetainedItem } from "../trash/retained";
 import styles from "./ItemDetail.module.css";
 
 interface FactProps {
@@ -75,6 +76,7 @@ function WarrantyStatus({ until }: { until: string }) {
 }
 
 function Unknown({ onAdd }: { onAdd: () => void }) {
+  if (useRetainedItem()) return <>{COMMON.unknown}</>;
   return (
     <button type="button" className={styles.addLink} onClick={onAdd}>
       {DETAIL_COPY.add}
@@ -158,6 +160,7 @@ export function ItemFacts({
   onEdit,
   onSavePrice,
 }: ItemFactsProps) {
+  const readOnly = useRetainedItem();
   const [editingPrice, setEditingPrice] = useState(false);
   const iconProps = {
     "aria-hidden": true,
@@ -181,9 +184,11 @@ export function ItemFacts({
           <Fact
             label={ITEM_COPY.pricePaid}
             action={
-              <IconButton label={DETAIL_COPY.editPrice} onClick={editPrice}>
-                <Pencil aria-hidden="true" />
-              </IconButton>
+              !readOnly && (
+                <IconButton label={DETAIL_COPY.editPrice} onClick={editPrice}>
+                  <Pencil aria-hidden="true" />
+                </IconButton>
+              )
             }
           >
             {item.pricePaid ? (
@@ -242,9 +247,11 @@ export function ItemFacts({
         <Fact
           label={ITEM_COPY.tags}
           action={
-            <IconButton label={DETAIL_COPY.addTag} onClick={onEdit}>
-              <Plus aria-hidden="true" />
-            </IconButton>
+            !readOnly && (
+              <IconButton label={DETAIL_COPY.addTag} onClick={onEdit}>
+                <Plus aria-hidden="true" />
+              </IconButton>
+            )
           }
         >
           <span className={styles.chips}>

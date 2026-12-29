@@ -42,3 +42,28 @@ func TestComposeFilesPinOneImmutableRelease(t *testing.T) {
 		}
 	}
 }
+
+// The published image already honours TMPDIR. It must have room for a
+// database larger than the intentionally small /tmp mount, even on first use.
+func TestComposeVerificationScratch(t *testing.T) {
+	for _, name := range publishedComposeFiles {
+		t.Run(name, func(t *testing.T) {
+			content, err := os.ReadFile(filepath.Join("..", "..", name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			keeps, _, _ := strings.Cut(string(content), "\n  caddy:")
+			for _, setting := range []string{
+				"      TMPDIR: ${TMPDIR:-/data}",
+				"      - keeps_data:/data",
+				"    user: \"74532:74532\"",
+				"    read_only: true",
+				"      - /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777",
+			} {
+				if !strings.Contains(keeps, "\n"+setting+"\n") {
+					t.Errorf("missing Keeps setting %q", setting)
+				}
+			}
+		})
+	}
+}

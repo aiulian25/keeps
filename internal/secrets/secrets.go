@@ -29,6 +29,9 @@ type Keys struct {
 	aead  cipher.AEAD
 }
 
+// ValidKeySize is the instance key requirement for both live and archived keys.
+func ValidKeySize(size int64) bool { return size == keyBytes }
+
 // LoadOrCreate reads the instance key, creating it on first start.
 func LoadOrCreate(path string) (*Keys, error) {
 	key, err := os.ReadFile(path)
@@ -38,7 +41,7 @@ func LoadOrCreate(path string) (*Keys, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(key) != keyBytes {
+	if !ValidKeySize(int64(len(key))) {
 		return nil, fmt.Errorf("instance key %s has the wrong length", path)
 	}
 	return FromBytes(key)
@@ -66,7 +69,7 @@ func (k *Keys) Reload(path string) error {
 	if err != nil {
 		return err
 	}
-	if len(key) != keyBytes {
+	if !ValidKeySize(int64(len(key))) {
 		return fmt.Errorf("instance key %s has the wrong length", path)
 	}
 	aead, err := newAEAD(key)

@@ -58,6 +58,11 @@ export function formatDay(value: string) {
   return dateFormat.format(parseDate(value));
 }
 
+export function formatDateTime(value: string) {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? "" : dateTimeFormat.format(date);
+}
+
 export function formatDayMonth(value: string) {
   return dayMonthFormat.format(parseDate(value));
 }

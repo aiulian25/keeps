@@ -100,7 +100,7 @@ func (s *Service) RecoverAdministrator(ctx context.Context, code string, newPass
 		return audit.Record(ctx, transaction, householdID, userID, audit.AdminRecovered, "")
 	})
 	if errors.Is(err, ErrRecoveryInvalid) {
-		s.recordFailure(ctx, subject)
+		err = s.failedAttempt(ctx, err, subject)
 	}
 	return result, err
 }
@@ -117,11 +117,8 @@ func (s *Service) handleRecover(writer http.ResponseWriter, request *http.Reques
 	if errors.Is(err, ErrRecoveryInvalid) {
 		return httpapi.FieldError("code", "recovery_invalid", "That recovery code is wrong, used or expired. Run keeps recover-admin again.")
 	}
-	if errors.Is(err, ErrPasswordTooShort) {
-		return httpapi.FieldError("newPassword", "password_too_short", errorMessages[ErrPasswordTooShort].Message)
-	}
 	if err != nil {
-		return err
+		return replacementPasswordError(err)
 	}
 	s.setSessionCookie(writer, result.Token, result.Expires)
 	httpapi.WriteJSON(writer, http.StatusOK, map[string]bool{"signedIn": true})

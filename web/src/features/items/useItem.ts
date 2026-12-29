@@ -57,19 +57,25 @@ export function useItem(itemId: number) {
 export function useItemHistory(itemId: number, revision: number) {
   const [state, setState] = useState<{
     key: string;
-    revisions: Revision[];
+    revisions: Revision[] | null;
   } | null>(null);
-  const key = `${itemId}:${revision}`;
+  const [attempt, setAttempt] = useState(0);
+  const key = `${itemId}:${revision}:${attempt}`;
   useEffect(() => {
     let active = true;
     itemsApi
       .history(itemId)
       .then((revisions) => active && setState({ key, revisions }))
-      .catch(() => active && setState({ key, revisions: [] }));
+      .catch(() => active && setState({ key, revisions: null }));
     return () => {
       active = false;
     };
   }, [itemId, key]);
   const current = state?.key === key ? state : null;
-  return { revisions: current?.revisions ?? [], loading: current === null };
+  return {
+    revisions: current?.revisions ?? [],
+    loading: current === null,
+    failed: current?.revisions === null,
+    retry: () => setAttempt((value) => value + 1),
+  };
 }

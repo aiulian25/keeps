@@ -23,8 +23,8 @@ const (
 	maximumFormBytes = 64 << 10
 )
 
-// submittedCSRF reads the token from the header, or from a small urlencoded
-// form body for native form posts that stream large downloads to disk.
+// submittedCSRF checks the header first and retains the bounded form fallback.
+// Token extraction does not change which body formats a handler accepts.
 func submittedCSRF(request *http.Request) string {
 	if token := request.Header.Get(csrfHeader); token != "" {
 		return token
@@ -75,7 +75,11 @@ func (s *Service) Protect(next http.Handler) http.Handler {
 			return
 		}
 		session, err := s.sessionFromRequest(request)
-		if err != nil || session.AwaitingSecondFactor {
+		if err != nil {
+			httpapi.WriteError(writer, request, translate(err))
+			return
+		}
+		if session.AwaitingSecondFactor {
 			httpapi.WriteError(writer, request, httpapi.ErrUnauthenticated)
 			return
 		}
@@ -85,6 +89,7 @@ func (s *Service) Protect(next http.Handler) http.Handler {
 			return
 		}
 		principal := Principal{
+			tokenHash:         session.tokenHash,
 			UserID:            session.UserID,
 			HouseholdID:       session.HouseholdID,
 			SessionID:         session.ID,

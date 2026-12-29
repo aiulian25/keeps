@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"os"
 	"path/filepath"
 	"testing"
@@ -71,5 +72,119 @@ func TestSnapshot(t *testing.T) {
 	}
 	if info, err := os.Stat(destination); err != nil || info.Size() == 0 {
 		t.Fatalf("snapshot missing: %v", err)
+	}
+}
+
+// Build the actual old schema so later migrations cannot leak into fixtures.
+func priorStore(t *testing.T, version int) (*Store, string) {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "keeps.db")
+	db, err := sql.Open("sqlite", path+connectionOptions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	s := &Store{Database: db, path: path}
+	if _, err := s.SchemaVersion(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	migrations, err := availableMigrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range migrations {
+		if m.version > version {
+			break
+		}
+		script, err := migrationFiles.ReadFile(migrationDirectory + "/" + m.name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(string(script)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec("INSERT INTO schema_migrations(version,applied_at) VALUES (?,?)", m.version, Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return s, dir
+}
+
+func TestDisableProofMigrationPreservesExistingSessions(t *testing.T) {
+	ctx := t.Context()
+	s, dir := priorStore(t, 11)
+	if _, err := s.Database.Exec(`
+		INSERT INTO households(name,created_at) VALUES ('Home','now');
+		INSERT INTO users(household_id,username,display_name,password_hash,webauthn_handle,created_at,updated_at)
+			VALUES(1,'test','Test','test',randomblob(32),'now','now');
+		INSERT INTO sessions(user_id,token_hash,csrf_token,created_at,last_seen_at,expires_at)
+			VALUES(1,randomblob(32),'test','now','now','later');
+		INSERT INTO totp_credentials VALUES(1,randomblob(32),1,42,'now');
+		INSERT INTO recovery_codes(user_id,code_hash) VALUES(1,randomblob(32));
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	upgraded, err := Open(ctx, filepath.Join(dir, "keeps.db"), filepath.Join(dir, "backups"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upgraded.Close()
+	var kept, proofs int
+	err = upgraded.Database.QueryRow(`SELECT count(*),(SELECT count(*) FROM totp_disable_proofs)
+		FROM sessions JOIN totp_credentials USING(user_id) JOIN recovery_codes USING(user_id)
+		WHERE enabled=1 AND last_used_step=42 AND used_at IS NULL`).Scan(&kept, &proofs)
+	if err != nil || kept != 1 || proofs != 0 {
+		t.Fatalf("retained %d, proofs %d, err %v", kept, proofs, err)
+	}
+}
+
+func TestManagementGenerationMigration(t *testing.T) {
+	old, dir := priorStore(t, 12)
+	_, err := old.Database.Exec(`
+ INSERT INTO households(name,created_at) VALUES ('Home','now');
+ INSERT INTO users(household_id,username,display_name,password_hash,webauthn_handle,created_at,updated_at)
+ VALUES(1,'test','Test','test',randomblob(32),'now','now');
+ INSERT INTO sessions(id,user_id,token_hash,csrf_token,created_at,last_seen_at,expires_at) VALUES(42,1,randomblob(32),'test','now','now','later');
+ INSERT INTO totp_credentials VALUES(1,randomblob(32),1,42,'now');
+ INSERT INTO totp_disable_proofs SELECT token_hash,1,'now' FROM sessions;
+ INSERT INTO passkeys(id,user_id,credential_id,credential_json,name,created_at) VALUES(98,1,x'00ff01','{ "id": "AP8B" }','Legacy','now');`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := filepath.Join(dir, "backup.db")
+	if err := old.Snapshot(t.Context(), snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{old.Path(), snapshot} {
+		s, err := Open(t.Context(), path, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		var key, session string
+		read := func() {
+			t.Helper()
+			err := s.Database.QueryRow(`SELECT p.generation,s.generation FROM passkeys p JOIN sessions s USING(user_id)
+ JOIN totp_disable_proofs d ON d.token_hash=s.token_hash WHERE p.id=98 AND s.id=42 AND p.credential_id=x'00ff01' AND p.credential_json='{ "id": "AP8B" }'`).Scan(&key, &session)
+			if err != nil || len(key) != 32 || len(session) != 32 || key == session {
+				t.Fatalf("migration lost row data or generations: %v", err)
+			}
+		}
+		read()
+		k, v := key, session
+		if err := s.Reopen(t.Context(), ""); err != nil {
+			t.Fatal(err)
+		}
+		read()
+		if key != k || session != v {
+			t.Fatal("generation changed on reopen")
+		}
 	}
 }

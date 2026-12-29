@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import { Pencil } from "lucide-react";
 import { attachmentUrl } from "../../api/client";
 import { groupsApi } from "../../api/endpoints";
@@ -13,6 +13,7 @@ import styles from "./RoomBanner.module.css";
 
 interface RoomBannerProps {
   room: Group;
+  version: number;
   /** "1 item", already worded for the current results. */
   countLabel: string;
   onRoomChanged: () => void;
@@ -21,13 +22,13 @@ interface RoomBannerProps {
 /** Heads the Items page when one room is chosen: its photo, words and total. */
 export function RoomBanner({
   room,
+  version,
   countLabel,
   onRoomChanged,
 }: RoomBannerProps) {
   const [editing, setEditing] = useState(false);
   const { notify } = useToast();
-  const reloadCostsWhenRoomChanges = useMemo(() => [room], [room]);
-  const costs = useRoomCosts(true, reloadCostsWhenRoomChanges);
+  const costs = useRoomCosts(true, `${room.id}:${version}`);
   const total = formatCosts(costs?.rooms[String(room.id)]);
   const facts = total
     ? `${countLabel} · ${ROOM_COPY.total(total)}`

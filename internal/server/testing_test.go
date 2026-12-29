@@ -88,6 +88,10 @@ func (r response) code() string {
 }
 
 func (c *testClient) do(method string, path string, body any) response {
+	return c.doIfMatch(method, path, body, "")
+}
+
+func (c *testClient) doIfMatch(method, path string, body any, match string) response {
 	c.server.t.Helper()
 	var reader io.Reader
 	contentType := ""
@@ -101,6 +105,9 @@ func (c *testClient) do(method string, path string, body any) response {
 		contentType = "application/json"
 	}
 	request, _ := http.NewRequest(method, c.server.http.URL+path, reader)
+	if match != "" {
+		request.Header.Set("If-Match", match)
+	}
 	if contentType != "" {
 		request.Header.Set("Content-Type", contentType)
 	}

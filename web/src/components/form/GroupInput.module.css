@@ -15,6 +15,10 @@
   box-shadow: 0 0 0 1px var(--color-focus);
 }
 
+.control[data-invalid] {
+  border-color: var(--color-danger);
+}
+
 .input {
   flex: 1;
   min-width: 8em;
@@ -30,6 +34,8 @@
 }
 
 .chip {
+  max-width: 100%;
+  overflow-wrap: anywhere;
   display: inline-flex;
   align-items: center;
   gap: 2px;

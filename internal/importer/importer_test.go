@@ -224,7 +224,10 @@ func TestFailedImageIsNotGivenToOtherVariants(t *testing.T) {
 	shared := []string{"https://shop.example/missing.png", "https://shop.example/good.png"}
 	extracted := extract.Result{Candidates: []extract.Candidate{{ImageURLs: shared}, {ImageURLs: shared}}}
 	candidates := make([]Candidate, 2)
-	service.downloadImages(ctx, 1, draft.ID, extracted, candidates)
+	if _, err := database.Database.Exec("UPDATE imports SET state = 'running', attempts = 1 WHERE id = ?", draft.ID); err != nil {
+		t.Fatal(err)
+	}
+	service.downloadImages(ctx, importJob{id: draft.ID, householdID: 1, attempt: 1}, extracted, candidates)
 	for index, candidate := range candidates {
 		if len(candidate.ImageIDs) != 1 || candidate.ImageIDs[0] == 0 {
 			t.Fatalf("variant %d got %v", index, candidate.ImageIDs)
@@ -274,6 +277,99 @@ func TestImportedPhotoWithAnOversizedExtensionStillImports(t *testing.T) {
 		original := sha256.Sum256(pngImage())
 		if filename == "" || utf8.RuneCountInString(filename) > attachments.FilenameMaximumRunes || checksum != hex.EncodeToString(original[:]) {
 			t.Fatalf("%s stored %q (%d runes) with checksum %s", pageURL, filename, utf8.RuneCountInString(filename), checksum)
+		}
+	}
+}
+
+func TestCameraOfferReviewAndSave(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		missing  bool
+		selected int
+	}{
+		{"first", false, 0}, {"second", false, 1}, {"missing seller", true, 0}, {"alternative after missing seller", true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			const link = "https://shop.example/camera"
+			page := fixture(t, "jsonld-array-types.html")
+			if tc.missing {
+				page = bytes.Replace(page, []byte(`"seller": "Shop One"`), []byte(`"seller": ""`), 1)
+			}
+			service, db := newTestService(t, &fakeFetcher{pages: map[string][]byte{link: page, "https://cdn.example.test/camera.jpg": pngImage()}})
+			draft, err := service.Start(ctx, 1, 1, link)
+			if err != nil || !service.processNext(ctx) {
+				t.Fatalf("start: %v", err)
+			}
+			review, err := service.Get(ctx, 1, draft.ID)
+			if err != nil || len(review.Candidates) != 2 {
+				t.Fatalf("review: %+v, %v", review.Candidates, err)
+			}
+			firstSeller := "Shop One"
+			if tc.missing {
+				firstSeller = ""
+			}
+			sellers := []string{firstSeller, "Shop Two"}
+			amounts := []string{"499.00", "479.00"}
+			for i, c := range review.Candidates {
+				if c.Name != "Field Camera X1" || c.ListingPrice == nil || c.ListingPrice.Amount != amounts[i] || c.ListingPrice.Currency != "EUR" || c.Seller != sellers[i] || c.Availability != []string{"", "OutOfStock"}[i] {
+					t.Fatalf("offer %d: %+v price %+v", i, c, c.ListingPrice)
+				}
+				if len(review.Images) != 1 || len(c.ImageIDs) != 1 || c.ImageIDs[0] != review.Images[0].ID {
+					t.Fatalf("offer %d lost shared photo: %v", i, c.ImageIDs)
+				}
+			}
+			chosen := review.Candidates[tc.selected]
+			saved, err := service.Save(ctx, 1, 1, draft.ID, tc.selected, items.Input{Name: chosen.Name, Seller: chosen.Seller, AttachmentIDs: chosen.ImageIDs}, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Reopen(ctx, ""); err != nil {
+				t.Fatal(err)
+			}
+			got, err := service.items.Get(ctx, 1, saved.ID)
+			if err != nil || got.Listing == nil || got.Listing.Price == nil || *got.Listing.Price != *chosen.ListingPrice || got.Seller != sellers[tc.selected] || got.PricePaid != nil || len(got.Photos) != 1 {
+				t.Fatalf("saved: %+v, %v", got, err)
+			}
+			if got.Seller != "" && got.FieldSources["seller"] != "import" {
+				t.Fatalf("seller origin: %v", got.FieldSources)
+			}
+		})
+	}
+}
+
+func TestOffersKeepProductOrderAndMissingPrices(t *testing.T) {
+	ctx := t.Context()
+	service, _ := newTestService(t, &fakeFetcher{})
+	draft, err := service.StartFromPage(ctx, 1, 1, PageSnapshot{
+		URL: "https://shop.example/catalog",
+		StructuredData: []string{`[
+ {"@type":"Product","name":"Lamp","offers":[
+ {"@type":"Offer","seller":"A","availability":"LimitedAvailability"},
+ {"@type":"Offer","price":"12","priceCurrency":"GBP","seller":"B"}]},
+ {"@type":"Product","name":"Chair","offers":[
+ {"@type":"Offer","seller":"C"},
+ {"@type":"Offer","seller":"D"}]},
+ {"@type":"Product","name":"Desk"}
+ ]`},
+	})
+	if err != nil || !service.processNext(ctx) {
+		t.Fatalf("start: %v", err)
+	}
+	review, err := service.Get(ctx, 1, draft.ID)
+	if err != nil || len(review.Candidates) != 5 {
+		t.Fatalf("review: %+v, %v", review.Candidates, err)
+	}
+	for i, want := range []struct {
+		product                    int
+		name, seller, availability string
+	}{
+		{1, "Lamp", "B", ""}, {2, "Chair", "C", ""}, {3, "Desk", "", ""},
+		{1, "Lamp", "A", "LimitedAvailability"}, {2, "Chair", "D", ""},
+	} {
+		c := review.Candidates[i]
+		if c.ProductNumber != want.product || c.Name != want.name || c.Seller != want.seller || c.Availability != want.availability || (c.ListingPrice != nil) != (i == 0) {
+			t.Errorf("candidate %d: %+v", i, c)
 		}
 	}
 }

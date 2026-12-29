@@ -169,7 +169,7 @@ func (s *Service) Claim(ctx context.Context, request ClaimRequest) (token string
 		return err
 	})
 	if errors.Is(err, ErrSetupCodeInvalid) {
-		s.recordFailure(ctx, setupSubjectPrefix+request.ClientAddress)
+		err = s.failedAttempt(ctx, err, setupSubjectPrefix+request.ClientAddress)
 	}
 	return token, expires, err
 }

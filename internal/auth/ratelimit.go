@@ -12,6 +12,10 @@ import (
 )
 
 const (
+	// Measure inactivity from the end of the last delay, including legacy rows.
+	failureWindow       = 15 * time.Minute
+	failureCleanupBatch = 256
+
 	userSubjectPrefix   = "user:"
 	clientSubjectPrefix = "client:"
 	setupSubjectPrefix  = "setup:"
@@ -44,7 +48,10 @@ func clientSubject(address string) string {
 // period. Delays grow progressively but always expire, so an attacker cannot
 // lock the owner out permanently.
 func (s *Service) checkRateLimit(ctx context.Context, subjects ...string) error {
-	now := time.Now()
+	return s.checkRateLimitAt(ctx, time.Now(), subjects...)
+}
+
+func (s *Service) checkRateLimitAt(ctx context.Context, now time.Time, subjects ...string) error {
 	for _, subject := range subjects {
 		var blockedUntil string
 		err := s.store.Database.QueryRowContext(ctx, `SELECT blocked_until FROM login_failures WHERE subject = ?`, subject).Scan(&blockedUntil)
@@ -54,24 +61,44 @@ func (s *Service) checkRateLimit(ctx context.Context, subjects ...string) error 
 		if err != nil {
 			return err
 		}
-		until, _ := store.ParseTime(blockedUntil)
+		until, err := store.ParseTime(blockedUntil)
+		if err != nil {
+			return err
+		}
 		if now.Before(until) {
-			return &ErrRateLimited{RetryAfter: until.Sub(now).Round(time.Second)}
+			return &ErrRateLimited{RetryAfter: (until.Sub(now) + time.Second - 1).Truncate(time.Second)}
 		}
 	}
 	return nil
 }
 
 func (s *Service) recordFailure(ctx context.Context, subjects ...string) error {
+	// BEGIN IMMEDIATE takes the writer lock before reading any counters.
+	return s.store.Transaction(ctx, func(tx *sql.Tx) error {
+		return recordFailuresAt(ctx, tx, time.Now(), subjects...)
+	})
+}
+
+func recordFailuresAt(ctx context.Context, tx *sql.Tx, now time.Time, subjects ...string) error {
 	for _, subject := range subjects {
 		var failures int
-		err := s.store.Database.QueryRowContext(ctx, `SELECT failures FROM login_failures WHERE subject = ?`, subject).Scan(&failures)
+		var previous string
+		err := tx.QueryRowContext(ctx, `SELECT failures, blocked_until FROM login_failures WHERE subject = ?`, subject).Scan(&failures, &previous)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
+		if err == nil {
+			until, err := store.ParseTime(previous)
+			if err != nil {
+				return err
+			}
+			if !now.Before(until.Add(failureWindow)) {
+				failures = 0
+			}
+		}
 		failures++
-		blockedUntil := time.Now().Add(delayAfter(failures))
-		_, err = s.store.Database.ExecContext(ctx, `INSERT INTO login_failures (subject, failures, blocked_until) VALUES (?, ?, ?)
+		blockedUntil := now.Add(delayAfter(failures))
+		_, err = tx.ExecContext(ctx, `INSERT INTO login_failures (subject, failures, blocked_until) VALUES (?, ?, ?)
 			ON CONFLICT(subject) DO UPDATE SET failures = excluded.failures, blocked_until = excluded.blocked_until`,
 			subject, failures, store.FormatTime(blockedUntil))
 		if err != nil {
@@ -81,10 +108,25 @@ func (s *Service) recordFailure(ctx context.Context, subjects ...string) error {
 	return nil
 }
 
-func (s *Service) clearFailures(ctx context.Context, subjects ...string) {
-	for _, subject := range subjects {
-		s.store.Database.ExecContext(ctx, `DELETE FROM login_failures WHERE subject = ?`, subject)
+func (s *Service) failedAttempt(ctx context.Context, rejection error, subjects ...string) error {
+	if err := s.recordFailure(ctx, subjects...); err != nil {
+		return err
 	}
+	return rejection
+}
+
+func clearFailures(ctx context.Context, tx *sql.Tx, subject string) error {
+	_, err := tx.ExecContext(ctx, `DELETE FROM login_failures WHERE subject = ?`, subject)
+	return err
+}
+
+func (s *Service) purgeFailures(ctx context.Context, now time.Time) error {
+	// Compare UTC prefixes so variable fractional precision never retires
+	// a row early. Leave the entire cutoff second for the next sweep.
+	cutoff := now.Add(-failureWindow).UTC().Format("2006-01-02T15:04:05")
+	_, err := s.store.Database.ExecContext(ctx, `DELETE FROM login_failures WHERE subject IN
+		(SELECT subject FROM login_failures WHERE blocked_until < ? LIMIT ?)`, cutoff, failureCleanupBatch)
+	return err
 }
 
 func delayAfter(failures int) time.Duration {

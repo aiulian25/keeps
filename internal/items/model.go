@@ -2,6 +2,7 @@
 package items
 
 import (
+	"fmt"
 	"regexp"
 	"strings"
 	"time"
@@ -10,6 +11,7 @@ import (
 	"github.com/aiulian25/keeps/internal/config"
 	"github.com/aiulian25/keeps/internal/httpapi"
 	"github.com/aiulian25/keeps/internal/money"
+	"github.com/aiulian25/keeps/internal/organise"
 )
 
 // Conditions lists the allowed item conditions; "" means not recorded.
@@ -59,6 +61,11 @@ type Input struct {
 	Collections    []string      `json:"collections"`
 	PurchaseID     int64         `json:"purchaseId"`
 	AttachmentIDs  []int64       `json:"attachmentIds"`
+	// Drafts pair each ID with its upload token. Older callers send IDs alone.
+	AttachmentTokens []string `json:"attachmentTokens,omitempty"`
+
+	// Optional precondition when joining a purchase from a saved draft.
+	PurchaseCreatedAt string `json:"purchaseCreatedAt,omitempty"`
 }
 
 // normalised is Input after validation, with money in minor units.
@@ -96,12 +103,11 @@ func validate(input Input, householdCurrency string) (normalised, error) {
 	result.Notes = strings.TrimRight(input.Notes, " \n\t")
 	result.Seller = clean(input.Seller)
 	result.OrderReference = clean(input.OrderReference)
-	result.Room = clean(input.Room)
-	result.Category = clean(input.Category)
-	result.Tags = uniqueNames(input.Tags)
-	result.Collections = uniqueNames(input.Collections)
-
 	fields := map[string]string{}
+	result.Room = groupName("room", input.Room, fields)
+	result.Category = groupName("category", input.Category, fields)
+	result.Tags = groupNames("tags", input.Tags, fields)
+	result.Collections = groupNames("collections", input.Collections, fields)
 	if result.Name == "" {
 		fields["name"] = "Enter a name."
 	}
@@ -134,10 +140,6 @@ func validate(input Input, householdCurrency string) (normalised, error) {
 		}
 	}
 	result.Measurements = normaliseMeasurements(input.Measurements, fields)
-	if len(result.Tags) > maximumGroupNames || len(result.Collections) > maximumGroupNames {
-		fields["tags"] = "Too many tags or collections."
-	}
-
 	if input.PricePaid != nil && clean(input.PricePaid.Amount) != "" {
 		currency := input.PricePaid.Currency
 		if clean(currency) == "" {
@@ -209,17 +211,34 @@ func parsePurchaseDate(date PurchaseDate) (string, string, bool) {
 	return "", "", false
 }
 
-func uniqueNames(names []string) []string {
+// Inline groups are optional. Keep errors on the parent form's field
+// instead of forwarding the standalone group's "name" error.
+func groupName(field, value string, fields map[string]string) string {
+	if strings.TrimSpace(value) == "" {
+		return ""
+	}
+	name, err := organise.CleanName(value)
+	if err != nil {
+		fields[field] = fmt.Sprintf("Use up to %d characters per name.", config.GroupNameMaximumLength)
+		return value
+	}
+	return name
+}
+
+func groupNames(field string, names []string, fields map[string]string) []string {
 	seen := map[string]bool{}
 	unique := []string{}
 	for _, name := range names {
-		name = strings.Join(strings.Fields(name), " ")
+		name = groupName(field, name, fields)
 		key := strings.ToLower(name)
 		if name == "" || seen[key] {
 			continue
 		}
 		seen[key] = true
 		unique = append(unique, name)
+	}
+	if len(unique) > maximumGroupNames && fields[field] == "" {
+		fields[field] = fmt.Sprintf("Use up to %d %s.", maximumGroupNames, field)
 	}
 	return unique
 }
@@ -266,6 +285,7 @@ type Item struct {
 	PricePaid          *Money            `json:"pricePaid"`
 	PurchaseDate       *PurchaseDate     `json:"purchaseDate"`
 	PurchaseID         int64             `json:"purchaseId"`
+	PurchaseCreatedAt  string            `json:"purchaseCreatedAt,omitempty"`
 	SharedWith         []Reference       `json:"sharedWith"`
 	Room               *Reference        `json:"room"`
 	Category           *Reference        `json:"category"`

@@ -10,6 +10,11 @@ export interface PresetResult {
 
 const SINGLE_FIELDS = ["room", "category", "condition", "notes"] as const;
 const LIST_FIELDS = ["tags", "collections"] as const;
+export const PRESET_GROUP_FIELDS: readonly string[] = [
+  "room",
+  "category",
+  ...LIST_FIELDS,
+];
 
 /**
  * Applies a preset without overwriting anything typed: empty single fields

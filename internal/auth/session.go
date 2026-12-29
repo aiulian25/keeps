@@ -23,13 +23,12 @@ var errNoSession = errors.New("no valid session")
 
 type sessionRecord struct {
 	ID                   int64
+	tokenHash            []byte
 	UserID               int64
 	HouseholdID          int64
 	Username             string
 	CSRFToken            string
 	AwaitingSecondFactor bool
-	LastSeen             time.Time
-	Expires              time.Time
 	ReauthenticatedAt    string
 }
 
@@ -68,13 +67,33 @@ func (s *Service) createSession(ctx context.Context, executor audit.Executor, us
 	return token, expires, err
 }
 
+// sessionIdleTime checks both limits using the stored timestamps. RFC3339Nano
+// strings with different fractional precision need not sort chronologically.
+func sessionIdleTime(lastSeen, expires string, now time.Time) (time.Duration, error) {
+	deadline, err := store.ParseTime(expires)
+	if err != nil {
+		return 0, errors.New("invalid stored session deadline")
+	}
+	if !now.Before(deadline) {
+		return 0, errNoSession
+	}
+	last, err := store.ParseTime(lastSeen)
+	if err != nil {
+		return 0, errors.New("invalid stored session activity timestamp")
+	}
+	if now.Sub(last) > config.SessionIdleTimeout {
+		return 0, errNoSession
+	}
+	return now.Sub(last), nil
+}
+
 func (s *Service) lookupSession(ctx context.Context, token string) (sessionRecord, error) {
-	var record sessionRecord
+	record := sessionRecord{tokenHash: tokenVerifier(token)}
 	var lastSeen, expires string
 	var reauthenticated sql.NullString
 	err := s.store.Database.QueryRowContext(ctx, `SELECT s.id, s.user_id, u.household_id, u.username, s.csrf_token,
 			s.awaiting_second_factor, s.last_seen_at, s.expires_at, s.reauthenticated_at
-		FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?`, tokenVerifier(token)).
+		FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ?`, record.tokenHash).
 		Scan(&record.ID, &record.UserID, &record.HouseholdID, &record.Username, &record.CSRFToken,
 			&record.AwaitingSecondFactor, &lastSeen, &expires, &reauthenticated)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -83,20 +102,40 @@ func (s *Service) lookupSession(ctx context.Context, token string) (sessionRecor
 	if err != nil {
 		return sessionRecord{}, err
 	}
-	record.LastSeen, _ = store.ParseTime(lastSeen)
-	record.Expires, _ = store.ParseTime(expires)
 	record.ReauthenticatedAt = reauthenticated.String
 
 	now := time.Now()
-	idleExpired := now.Sub(record.LastSeen) > config.SessionIdleTimeout
-	if now.After(record.Expires) || idleExpired {
-		s.store.Database.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, record.ID)
-		return sessionRecord{}, errNoSession
+	idle, err := sessionIdleTime(lastSeen, expires, now)
+	if err != nil {
+		if errors.Is(err, errNoSession) {
+			s.store.Database.ExecContext(ctx, `DELETE FROM sessions WHERE id = ? AND token_hash = ?`, record.ID, record.tokenHash)
+		}
+		return sessionRecord{}, err
 	}
-	if now.Sub(record.LastSeen) > lastSeenWriteInterval {
-		s.store.Database.ExecContext(ctx, `UPDATE sessions SET last_seen_at = ? WHERE id = ?`, store.FormatTime(now), record.ID)
+	if idle > lastSeenWriteInterval {
+		if _, err := s.store.Database.ExecContext(ctx, `UPDATE sessions SET last_seen_at = ? WHERE id = ? AND token_hash = ?`, store.FormatTime(now), record.ID, record.tokenHash); err != nil {
+			return sessionRecord{}, err
+		}
 	}
 	return record, nil
+}
+
+// consumePendingSession must run in the issuance transaction. A numeric ID
+// can be reused, so match the verifier from the original cookie as well.
+// Any error, including expiry after lookup, rolls the deletion back.
+func consumePendingSession(ctx context.Context, tx *sql.Tx, pending sessionRecord) error {
+	var lastSeen, expires string
+	err := tx.QueryRowContext(ctx, `DELETE FROM sessions
+		WHERE id = ? AND user_id = ? AND token_hash = ? AND awaiting_second_factor = 1
+		RETURNING last_seen_at, expires_at`, pending.ID, pending.UserID, pending.tokenHash).Scan(&lastSeen, &expires)
+	if errors.Is(err, sql.ErrNoRows) {
+		return errNoSession
+	}
+	if err != nil {
+		return err
+	}
+	_, err = sessionIdleTime(lastSeen, expires, time.Now())
+	return err
 }
 
 func (s *Service) sessionFromRequest(request *http.Request) (sessionRecord, error) {
@@ -143,14 +182,31 @@ func revokeSessions(ctx context.Context, executor audit.Executor, userID int64, 
 	return err
 }
 
-func (s *Service) markReauthenticated(ctx context.Context, sessionID int64) error {
-	_, err := s.store.Database.ExecContext(ctx, `UPDATE sessions SET reauthenticated_at = ? WHERE id = ?`, store.Now(), sessionID)
+// Require the exact full session resolved by Protect, even if SQLite has
+// reused its ID. The immediate transaction prevents changes until commit.
+func requireFullSession(ctx context.Context, tx *sql.Tx, principal Principal) error {
+	var lastSeen, expires string
+	err := tx.QueryRowContext(ctx, `SELECT last_seen_at, expires_at FROM sessions
+ WHERE id = ? AND user_id = ? AND token_hash = ? AND awaiting_second_factor = 0`,
+		principal.SessionID, principal.UserID, principal.tokenHash).Scan(&lastSeen, &expires)
+	if errors.Is(err, sql.ErrNoRows) {
+		return errNoSession
+	}
+	if err != nil {
+		return err
+	}
+	_, err = sessionIdleTime(lastSeen, expires, time.Now())
 	return err
 }
 
 // RecentlyReauthenticated reports whether the principal confirmed their
 // identity within the reauthentication window.
 func RecentlyReauthenticated(principal Principal) bool {
+	return ConfirmationValidFor(principal, 0)
+}
+
+// ConfirmationValidFor allows a short margin for a follow-up request.
+func ConfirmationValidFor(principal Principal, margin time.Duration) bool {
 	if principal.ReauthenticatedAt == "" {
 		return false
 	}
@@ -158,7 +214,7 @@ func RecentlyReauthenticated(principal Principal) bool {
 	if err != nil {
 		return false
 	}
-	return time.Since(moment) <= config.ReauthenticationWindow
+	return time.Since(moment)+margin <= config.ReauthenticationWindow
 }
 
 // PurgeExpiredSessions removes expired rows; called periodically.
@@ -170,5 +226,8 @@ func (s *Service) PurgeExpiredSessions(ctx context.Context) error {
 		return err
 	}
 	_, err = s.store.Database.ExecContext(ctx, `DELETE FROM webauthn_challenges WHERE expires_at < ?`, store.FormatTime(now))
-	return err
+	if err != nil {
+		return err
+	}
+	return s.purgeFailures(ctx, now)
 }

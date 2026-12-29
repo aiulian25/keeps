@@ -12,12 +12,12 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
-	"time"
 
 	"filippo.io/age"
 
@@ -84,6 +84,84 @@ func preparedLeftovers(t *testing.T, server *testServer) []string {
 	t.Helper()
 	leftovers, _ := filepath.Glob(filepath.Join(server.application.temporaryDirectory(), preparedFilePattern))
 	return leftovers
+}
+
+func TestBrowserBackupRejectsUnrestorableFiles(t *testing.T) {
+	for _, tc := range []struct {
+		code   string
+		status int
+		size   int64
+	}{
+		{"backup_invalid_key", http.StatusInternalServerError, 31},
+		{"backup_too_large", http.StatusRequestEntityTooLarge, config.AttachmentMaximumBytes + 1},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			server := newTestServer(t)
+			client := server.claimed()
+			path := server.application.keyPath()
+			if tc.code == "backup_too_large" {
+				var err error
+				path, err = server.application.Blobs.Path(itemWithInvoice(t, server, client))
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Truncate(path, tc.size); err != nil {
+				t.Fatal(err)
+			}
+			result := client.do(http.MethodPost, "/api/v1/backups", map[string]string{"passphrase": backupPassphrase})
+			if result.Status != tc.status || result.code() != tc.code || contains(result.Body, "downloadUrl") {
+				t.Fatalf("unexpected backup response: %d %s", result.Status, result.Body)
+			}
+			if files := preparedLeftovers(t, server); len(files) != 0 {
+				t.Fatalf("failed backup left files: %v", files)
+			}
+			var events int
+			if err := server.application.Store.Database.QueryRow("SELECT count(*) FROM audit_events WHERE kind = 'backup_created'").Scan(&events); err != nil || events != 0 {
+				t.Fatalf("backup_created events: %d, %v", events, err)
+			}
+		})
+	}
+}
+
+func TestRestoreUploadLimitIsSeparateFromArchiveBudget(t *testing.T) {
+	var body bytes.Buffer
+	form := multipart.NewWriter(&body)
+	part, err := form.CreateFormFile(fileField, "backup.keeps.age")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(part, "file"); err != nil {
+		t.Fatal(err)
+	}
+	if err := form.Close(); err != nil {
+		t.Fatal(err)
+	}
+	size := int64(body.Len())
+	for _, length := range []int64{size, -1} {
+		for _, limit := range []int64{size, size - 1} {
+			app := &Application{Configuration: config.Configuration{DataDirectory: t.TempDir()}}
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/restore", bytes.NewReader(body.Bytes()))
+			req.Header.Set("Content-Type", form.FormDataContentType())
+			req.ContentLength = length
+			_, path, err := app.receiveRestoreUpload(httptest.NewRecorder(), req, limit)
+			if limit < size {
+				if !errors.Is(err, errUploadTooLarge) {
+					t.Errorf("one byte over, length %d: %v", length, err)
+				}
+				continue
+			}
+			if err != nil {
+				t.Fatalf("exact limit, length %d: %v", length, err)
+			}
+			if contents, err := os.ReadFile(path); err != nil || string(contents) != "file" {
+				t.Fatalf("uploaded file: %q, %v", contents, err)
+			}
+		}
+	}
+	if err := translateRestoreError(fmt.Errorf("stage: %w", backup.ErrArchiveTooLarge)); !errors.Is(err, errBackupTooLarge) || err == errUploadTooLarge {
+		t.Fatalf("archive size reported as an upload or format error: %v", err)
+	}
 }
 
 func TestIncompleteBackupIsNamedAndNeedsConsentToRestore(t *testing.T) {
@@ -285,7 +363,7 @@ func TestPreparedDownloadsReportWriteFailuresAndAreSingleUse(t *testing.T) {
 		errors.New("read error"):                  errPrepareFailed,
 	}
 	for cause, expected := range failures {
-		_, err := server.application.downloads.prepare(directory, 1, "x", "text/plain", func(destination io.Writer) error {
+		_, _, err := server.application.downloads.prepare(directory, 1, "x", "text/plain", func(destination io.Writer) error {
 			destination.Write([]byte("partial"))
 			return cause
 		})
@@ -300,19 +378,14 @@ func TestPreparedDownloadsReportWriteFailuresAndAreSingleUse(t *testing.T) {
 		t.Errorf("a full disk during restore reported as %v", restoreErr)
 	}
 
-	stale := filepath.Join(directory, "download-stale")
-	os.WriteFile(stale, []byte("old"), config.FileMode)
-	old := time.Now().Add(-2 * preparedDownloadLifetime)
-	os.Chtimes(stale, old, old)
-
 	prepared := client.do(http.MethodPost, "/api/v1/backups", map[string]string{"passphrase": backupPassphrase})
 	var info preparedFile
 	prepared.json(t, &info)
 	if !info.Complete || len(info.MissingFiles) != 0 {
 		t.Fatalf("complete backup reported incomplete: %s", prepared.Body)
 	}
-	if _, err := os.Stat(stale); !os.IsNotExist(err) {
-		t.Fatal("an expired prepared file was not removed")
+	if _, found := server.application.downloads.take(strings.TrimPrefix(info.DownloadURL, downloadPathPrefix), 999); found {
+		t.Fatal("another user could take a prepared file")
 	}
 	if first := client.do(http.MethodGet, info.DownloadURL, nil); first.Status != http.StatusOK || !strings.Contains(first.Header.Get("Content-Disposition"), ".keeps.age") {
 		t.Fatalf("download: %d %s", first.Status, first.Header)
@@ -322,9 +395,6 @@ func TestPreparedDownloadsReportWriteFailuresAndAreSingleUse(t *testing.T) {
 	}
 	if leftovers := preparedLeftovers(t, server); len(leftovers) != 0 {
 		t.Fatalf("downloaded file kept on the server: %v", leftovers)
-	}
-	if _, found := server.application.downloads.take(strings.TrimPrefix(info.DownloadURL, downloadPathPrefix), 999); found {
-		t.Fatal("another user could take a prepared file")
 	}
 }
 

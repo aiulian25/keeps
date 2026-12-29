@@ -1,6 +1,9 @@
 package config
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func lookupFrom(values map[string]string) func(string) (string, bool) {
 	return func(name string) (string, bool) {
@@ -37,6 +40,53 @@ func TestLoadOrigin(t *testing.T) {
 			}
 			if err == nil && configuration.DataDirectory != DefaultDataDirectory {
 				t.Fatalf("data directory = %q", configuration.DataDirectory)
+			}
+		})
+	}
+}
+
+func TestBrowserOrigin(t *testing.T) {
+	for raw, want := range map[string]string{
+		"https://keeps.example:443":   "https://keeps.example",
+		"https://keeps.example:8443":  "https://keeps.example:8443",
+		"https://keeps.example:08443": "https://keeps.example:8443",
+		"https://192.0.2.1:443":       "https://192.0.2.1",
+		"https://[2001:0db8::1]:8443": "https://[2001:db8::1]:8443",
+		"https://[::1]:443":           "https://[::1]",
+		"http://localhost:80":         "http://localhost",
+		"http://localhost:6030":       "http://localhost:6030",
+		"https://localhost:80":        "https://localhost:80",
+	} {
+		t.Run(raw, func(t *testing.T) {
+			c, err := Load(lookupFrom(map[string]string{EnvironmentOrigin: raw, EnvironmentDevelopment: "1"}))
+			if err != nil || c.Origin.String() != want {
+				t.Fatalf("got %v err=%v, want %s", c.Origin, err, want)
+			}
+		})
+	}
+}
+
+func TestBrowserOriginCorrections(t *testing.T) {
+	for raw, hint := range map[string]string{
+		"https://2001:db8::1:443":     "brackets",
+		"https://[::ffff:192.0.2.1]":  "IPv4",
+		"https://Keeps.example:443":   "https://keeps.example",
+		"https://Keeps.example:8443":  "https://keeps.example:8443",
+		"https://bücher.example":      "https://xn--bcher-kva.example",
+		"http://LOCALHOST:80":         "http://localhost",
+		"https://:443":                "host",
+		"https://keeps.example:65536": "port",
+		"https://keeps.example:":      "port",
+		"https://keeps.example?":      "query",
+		"https://keeps.example#":      "fragment",
+		"https://127.1":               "IPv4",
+		"https://0x7f000001":          "IPv4",
+		"https://[fe80::1%25eth0]":    "IPv6",
+	} {
+		t.Run(raw, func(t *testing.T) {
+			_, err := parseOrigin(raw, true)
+			if err == nil || !strings.Contains(err.Error(), hint) {
+				t.Fatalf("want correction containing %q, got %v", hint, err)
 			}
 		})
 	}

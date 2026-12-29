@@ -1,13 +1,13 @@
-/**
- * Keeps makes the first linked photo the item's main photo, so the chosen
- * one goes first. If it isn't among the ids, the order is left as it is.
- */
-export function withMainPhotoFirst(
-  attachmentIds: number[],
-  mainPhotoId: number | null,
-) {
-  if (mainPhotoId === null || !attachmentIds.includes(mainPhotoId)) {
-    return attachmentIds;
-  }
-  return [mainPhotoId, ...attachmentIds.filter((id) => id !== mainPhotoId)];
+import type { Attachment } from "../../api/types";
+
+/** Keep the token with its file when moving the chosen main photo first. */
+export function attachmentFields(files: Attachment[], mainPhotoToken?: string) {
+  const main = files.find((file) => file.token === mainPhotoToken);
+  const ordered = main
+    ? [main, ...files.filter((file) => file !== main)]
+    : files;
+  return {
+    attachmentIds: ordered.map((file) => file.id),
+    attachmentTokens: ordered.map((file) => file.token ?? ""),
+  };
 }

@@ -1,12 +1,14 @@
-import { useState } from "react";
+import { useEffect, useEffectEvent, useState } from "react";
 import { KeyRound, ListOrdered, ShieldCheck } from "lucide-react";
 import type { Account, PasskeySummary, TotpSetup } from "../../api/types";
 import { OverflowMenu } from "../../components/Bits";
 import { Button } from "../../components/Button";
 import { useToast } from "../../components/Toast";
 import { COMMON } from "../../constants/copy";
+import { useSession } from "../../session/SessionContext";
 import { passkeysSupported } from "../../session/webauthn";
 import { AuthenticatorSetupDialog } from "./AuthenticatorSetupDialog";
+import { DisableAuthenticatorDialog } from "./DisableAuthenticatorDialog";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { TOTAL_RECOVERY_CODES } from "./constants";
 import { AUTHENTICATOR_COPY, PASSKEY_COPY, RECOVERY_COPY } from "./copy";
@@ -36,12 +38,16 @@ function passkeyDetails(passkey: PasskeySummary) {
 /** Passkeys (with their list), authenticator and recovery codes: the Security tab. */
 export function SecuritySections({ account }: { account: Account }) {
   const actions = useAccountActions();
+  const { refresh, replaceAccount } = useSession();
   const { notify } = useToast();
   const [namingPasskey, setNamingPasskey] = useState(false);
   const [renaming, setRenaming] = useState<PasskeySummary | null>(null);
   const [removing, setRemoving] = useState<PasskeySummary | null>(null);
   const [totpSetup, setTotpSetup] = useState<TotpSetup | null>(null);
   const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null);
+  const [refreshState, setRefreshState] = useState<
+    "idle" | "pending" | "failed"
+  >("idle");
   const [pending, setPending] = useState<PendingConfirmation>(null);
   const [startingAuthenticator, setStartingAuthenticator] = useState(false);
 
@@ -61,14 +67,59 @@ export function SecuritySections({ account }: { account: Account }) {
     }
   };
 
-  const confirmAuthenticator = async (code: string) => {
-    const codes = await actions.confirmAuthenticator(code);
-    setTotpSetup(null);
+  const showRecoveryCodes = (codes: string[]) => {
     setRecoveryCodes(codes);
+    setRefreshState("pending");
   };
 
+  const refreshDetails = () => {
+    refresh().then(
+      () => setRefreshState("idle"),
+      () => setRefreshState("failed"),
+    );
+  };
+
+  // Only a newly displayed set starts this work. Keep the confirmed
+  // count in the session even if the follow-up read fails.
+  const onCodesIssued = useEffectEvent((count: number) => {
+    replaceAccount({
+      ...account,
+      totpEnabled: true,
+      recoveryCodesRemaining: count,
+    });
+    refreshDetails();
+  });
+  useEffect(() => {
+    if (recoveryCodes) {
+      onCodesIssued(recoveryCodes.length);
+    }
+  }, [recoveryCodes]);
+
+  const refreshNotice = refreshState === "failed" && (
+    <div className={styles.inlineActions}>
+      <p role="status">
+        {account.totpEnabled
+          ? RECOVERY_COPY.refreshFailed
+          : AUTHENTICATOR_COPY.refreshFailed}
+      </p>
+      <Button
+        compact
+        onClick={() => {
+          setRefreshState("pending");
+          refreshDetails();
+        }}
+      >
+        {RECOVERY_COPY.retryRefresh}
+      </Button>
+    </div>
+  );
+
   const authenticatorAction = account.totpEnabled ? (
-    <Button compact onClick={() => setPending("turn-off-authenticator")}>
+    <Button
+      compact
+      disabled={refreshState === "pending"}
+      onClick={() => setPending("turn-off-authenticator")}
+    >
       {AUTHENTICATOR_COPY.turnOff}
     </Button>
   ) : (
@@ -102,7 +153,7 @@ export function SecuritySections({ account }: { account: Account }) {
               <li className="muted small">{PASSKEY_COPY.none}</li>
             )}
             {account.passkeys.map((passkey) => (
-              <li key={passkey.id} className={styles.subRow}>
+              <li key={passkey.generation} className={styles.subRow}>
                 <div className={styles.rowText}>
                   <span>{passkey.name}</span>
                   <span className={styles.rowDescription}>
@@ -154,7 +205,7 @@ export function SecuritySections({ account }: { account: Account }) {
           action={
             <Button
               compact
-              disabled={!account.totpEnabled}
+              disabled={!account.totpEnabled || refreshState === "pending"}
               onClick={() => setPending("new-codes")}
             >
               {RECOVERY_COPY.newCodes}
@@ -185,7 +236,9 @@ export function SecuritySections({ account }: { account: Account }) {
         initialName={renaming?.name ?? ""}
         submitLabel={COMMON.save}
         busyLabel={COMMON.saving}
-        onSubmit={(name) => actions.renamePasskey(renaming?.id ?? 0, name)}
+        onSubmit={async (name) => {
+          if (renaming) await actions.renamePasskey(renaming, name);
+        }}
         onClose={() => setRenaming(null)}
       />
       <ConfirmDialog
@@ -194,40 +247,53 @@ export function SecuritySections({ account }: { account: Account }) {
         text={PASSKEY_COPY.removeText}
         confirmLabel={PASSKEY_COPY.remove}
         danger
-        onConfirm={() => actions.removePasskey(removing?.id ?? 0)}
+        onConfirm={async () => {
+          if (removing) await actions.removePasskey(removing);
+        }}
         onClose={() => setRemoving(null)}
       />
-      <ConfirmDialog
-        open={pending === "turn-off-authenticator"}
-        title={AUTHENTICATOR_COPY.turnOffTitle}
-        text={AUTHENTICATOR_COPY.turnOffText}
-        confirmLabel={AUTHENTICATOR_COPY.turnOff}
-        danger
-        onConfirm={async () => {
-          await actions.turnOffAuthenticator();
-          notify({ title: AUTHENTICATOR_COPY.turnedOff });
-        }}
-        onClose={() => setPending(null)}
-      />
+      {pending === "turn-off-authenticator" && (
+        <DisableAuthenticatorDialog
+          verified={Boolean(account.totpDisableVerified)}
+          onConfirm={async (proof) => {
+            await actions.turnOffAuthenticator(proof);
+            setRefreshState("pending");
+            refreshDetails();
+            notify({ title: AUTHENTICATOR_COPY.turnedOff });
+          }}
+          onClose={() => setPending(null)}
+        />
+      )}
       <ConfirmDialog
         open={pending === "new-codes"}
         title={RECOVERY_COPY.newCodesTitle}
         text={RECOVERY_COPY.newCodesText}
         confirmLabel={RECOVERY_COPY.makeCodes}
-        onConfirm={async () =>
-          setRecoveryCodes(await actions.newRecoveryCodes())
-        }
+        onConfirm={async () => {
+          const result = await actions.newRecoveryCodes();
+          showRecoveryCodes(result.recoveryCodes);
+        }}
         onClose={() => setPending(null)}
       />
       <AuthenticatorSetupDialog
         setup={totpSetup}
-        onConfirm={confirmAuthenticator}
+        onConfirm={async (code) => {
+          const result = await actions.confirmAuthenticator(code);
+          setTotpSetup(null);
+          showRecoveryCodes(result.recoveryCodes);
+        }}
         onClose={() => setTotpSetup(null)}
       />
-      <RecoveryCodesDialog
-        codes={recoveryCodes}
-        onDone={() => setRecoveryCodes(null)}
-      />
+      {recoveryCodes ? (
+        <RecoveryCodesDialog
+          codes={recoveryCodes}
+          onDone={() => setRecoveryCodes(null)}
+        >
+          {refreshNotice}
+        </RecoveryCodesDialog>
+      ) : (
+        refreshNotice
+      )}
     </>
   );
 }

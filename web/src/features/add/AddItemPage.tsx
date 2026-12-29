@@ -15,6 +15,7 @@ import {
   BUTTON_COPY,
 } from "./copy";
 import type { AddItemState, ManualItemState } from "./manualState";
+import { unverifiedLink } from "./sourceReference";
 import { useGoBack } from "../../hooks/useGoBack";
 import styles from "./Add.module.css";
 
@@ -44,7 +45,7 @@ export function AddItemPage() {
     setLinkError({ message: "", code: "" });
     try {
       const draft = await importsApi.start(link);
-      const state: AddItemState = { url: link, room };
+      const state: AddItemState = { url: draft.sourceUrl, room };
       navigate(ROUTES.addImport(draft.id), { replace: true, state });
     } catch (error) {
       setLinkError(linkErrorFor(error));
@@ -77,7 +78,10 @@ export function AddItemPage() {
 
   const goManual = (focusInvoice: boolean) => {
     const state: ManualItemState = {
-      url: trimmedUrl || undefined,
+      url:
+        linkError.code === PRIVATE_DOCUMENT_CODE
+          ? undefined
+          : unverifiedLink(trimmedUrl, "typed"),
       focusInvoice,
       fields: { room },
     };
@@ -113,7 +117,10 @@ export function AddItemPage() {
                 autoComplete="off"
                 placeholder={ADD_COPY.urlPlaceholder}
                 value={url}
-                onChange={(event) => setUrl(event.target.value)}
+                onChange={(event) => {
+                  setUrl(event.target.value);
+                  setLinkError({ message: "", code: "" });
+                }}
                 aria-describedby={describedBy}
                 aria-invalid={invalid || undefined}
               />

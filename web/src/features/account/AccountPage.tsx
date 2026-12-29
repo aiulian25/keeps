@@ -35,7 +35,7 @@ const TAB_CONTENT: Record<AccountTab, (account: Account) => ReactNode> = {
       title={ACCOUNT_COPY.tabs.security}
       hint={ACCOUNT_COPY.securityOverviewHint}
     >
-      <SecuritySections account={account} />
+      <SecuritySections key={account.username} account={account} />
     </SettingsSection>
   ),
   "sign-in": () => <SessionsTab />,
@@ -46,12 +46,13 @@ const TAB_CONTENT: Record<AccountTab, (account: Account) => ReactNode> = {
 /** Panels 11 and 12: five tabs (DEV-09), each with its own URL. */
 export function AccountPage() {
   const { tab } = useParams();
-  const { account } = useSession();
+  const { account, sessionExpired } = useSession();
 
   if (!isAccountTab(tab)) {
     return <Navigate to={ROUTES.account(DEFAULT_ACCOUNT_TAB)} replace />;
   }
-  if (!account) {
+  // Drop one-time codes on expiry, even when sign-in overlays the page.
+  if (!account || (tab === "security" && sessionExpired)) {
     return null;
   }
 

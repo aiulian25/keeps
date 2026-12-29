@@ -69,7 +69,15 @@ func (s *Service) PasskeysAvailable() bool {
 	return s.passkeys != nil
 }
 
+// Keep the exact stored representation for optimistic concurrency checks.
+// Re-encoding older credential JSON can change its bytes.
+type passkeySnapshot struct {
+	encoded string
+	warned  bool
+}
+
 type passkeyUser struct {
+	snapshots   map[string]passkeySnapshot
 	id          int64
 	householdID int64
 	handle      []byte
@@ -84,7 +92,7 @@ func (u *passkeyUser) WebAuthnDisplayName() string                { return u.dis
 func (u *passkeyUser) WebAuthnCredentials() []webauthn.Credential { return u.credentials }
 
 func (s *Service) loadPasskeyUser(ctx context.Context, query string, argument any) (*passkeyUser, error) {
-	user := &passkeyUser{}
+	user := &passkeyUser{snapshots: make(map[string]passkeySnapshot)}
 	err := s.store.Database.QueryRowContext(ctx, `SELECT id, household_id, webauthn_handle, username, display_name FROM users WHERE `+query, argument).
 		Scan(&user.id, &user.householdID, &user.handle, &user.username, &user.displayName)
 	if err != nil {
@@ -104,6 +112,7 @@ func (s *Service) loadPasskeyUser(ctx context.Context, query string, argument an
 		if err := json.Unmarshal([]byte(encoded), &credential); err != nil {
 			return nil, err
 		}
+		user.snapshots[string(credential.ID)] = passkeySnapshot{encoded: encoded, warned: credential.Authenticator.CloneWarning}
 		user.credentials = append(user.credentials, credential)
 	}
 	return user, rows.Err()
@@ -131,7 +140,11 @@ func (s *Service) storeChallenge(ctx context.Context, userID int64, ceremony str
 	if err != nil {
 		return "", err
 	}
-	if inserted, _ := result.RowsAffected(); inserted == 0 {
+	inserted, err := result.RowsAffected()
+	if err != nil {
+		return "", err
+	}
+	if inserted == 0 {
 		return "", &ErrRateLimited{RetryAfter: config.WebAuthnChallengeLifetime}
 	}
 	return identifier, nil
@@ -143,10 +156,16 @@ func (s *Service) takeChallenge(ctx context.Context, identifier string, ceremony
 	var storedUser sql.NullInt64
 	err := s.store.Database.QueryRowContext(ctx, `DELETE FROM webauthn_challenges WHERE id = ? AND ceremony = ? RETURNING session_json, expires_at, user_id`,
 		identifier, ceremony).Scan(&encoded, &expires, &storedUser)
-	if err != nil {
+	if errors.Is(err, sql.ErrNoRows) {
 		return webauthn.SessionData{}, ErrPasskeyChallenge
 	}
-	expiry, _ := store.ParseTime(expires)
+	if err != nil {
+		return webauthn.SessionData{}, err
+	}
+	expiry, err := store.ParseTime(expires)
+	if err != nil {
+		return webauthn.SessionData{}, errors.New("invalid stored challenge deadline")
+	}
 	wrongUser := userID != 0 && storedUser.Int64 != userID
 	if time.Now().After(expiry) || wrongUser {
 		return webauthn.SessionData{}, ErrPasskeyChallenge
@@ -290,38 +309,67 @@ func (s *Service) FinishPasskeyLogin(ctx context.Context, challengeID string, cr
 	}
 	parsed, err := protocol.ParseCredentialRequestResponseBytes(credentialJSON)
 	if err != nil {
-		s.recordFailure(ctx, subject)
-		return SignInResult{}, ErrPasskeyRejected
+		return SignInResult{}, s.failedAttempt(ctx, ErrPasskeyRejected, subject)
 	}
 
 	var matchedUser *passkeyUser
+	// The library wraps callback errors as rejected assertions. Preserve
+	// local lookup failures separately, without disclosing unknown handles.
+	var lookupErr error
 	findUser := func(rawID, userHandle []byte) (webauthn.User, error) {
 		user, err := s.loadPasskeyUser(ctx, "webauthn_handle = ?", userHandle)
 		if err != nil {
+			if !errors.Is(err, sql.ErrNoRows) {
+				lookupErr = err
+			}
 			return nil, err
 		}
 		matchedUser = user
 		return user, nil
 	}
 	credential, err := s.passkeys.webauthn.ValidateDiscoverableLogin(findUser, session, parsed)
+	if lookupErr != nil {
+		return SignInResult{}, lookupErr
+	}
 	if err != nil || matchedUser == nil {
-		s.recordFailure(ctx, subject)
-		return SignInResult{}, ErrPasskeyRejected
+		return SignInResult{}, s.failedAttempt(ctx, ErrPasskeyRejected, subject)
 	}
 
+	return s.commitPasskeyLogin(ctx, matchedUser, credential, userAgent, clientAddress)
+}
+
+func (s *Service) commitPasskeyLogin(ctx context.Context, matchedUser *passkeyUser, credential *webauthn.Credential, userAgent, clientAddress string) (SignInResult, error) {
+	previous, ok := matchedUser.snapshots[string(credential.ID)]
+	if !ok {
+		return SignInResult{}, ErrPasskeyRejected
+	}
 	encoded, err := json.Marshal(credential)
 	if err != nil {
 		return SignInResult{}, err
 	}
 	var result SignInResult
 	err = s.store.Transaction(ctx, func(transaction *sql.Tx) error {
-		changed, err := transaction.ExecContext(ctx, `UPDATE passkeys SET credential_json = ?, last_used_at = ? WHERE credential_id = ? AND user_id = ?`,
-			string(encoded), store.Now(), credential.ID, matchedUser.id)
+		changed, err := transaction.ExecContext(ctx, `UPDATE passkeys SET credential_json = ?, last_used_at = ? WHERE credential_id = ? AND user_id = ? AND credential_json = ?`,
+			string(encoded), store.Now(), credential.ID, matchedUser.id, previous.encoded)
 		if err != nil {
 			return err
 		}
-		if count, _ := changed.RowsAffected(); count != 1 {
-			return ErrPasskeyRejected
+		count, err := changed.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if count != 1 {
+			// Removed or changed since verification. The challenge is spent.
+			return ErrPasskeyChallenge
+		}
+		// UpdateCounter leaves the advisory warning set on later increases.
+		if credential.Authenticator.CloneWarning && !previous.warned {
+			if err := audit.Record(ctx, transaction, matchedUser.householdID, matchedUser.id, audit.PasskeyCounterWarning, ""); err != nil {
+				return err
+			}
+		}
+		if err := clearFailures(ctx, transaction, passkeyBeginSubjectPrefix+clientAddress); err != nil {
+			return err
 		}
 		token, expires, err := s.createSession(ctx, transaction, matchedUser.id, false, userAgent)
 		if err != nil {
@@ -330,13 +378,14 @@ func (s *Service) FinishPasskeyLogin(ctx context.Context, challengeID string, cr
 		result = SignInResult{Token: token, Expires: expires}
 		return audit.Record(ctx, transaction, matchedUser.householdID, matchedUser.id, audit.SignedIn, "passkey")
 	})
-	if err == nil {
-		s.clearFailures(ctx, passkeyBeginSubjectPrefix+clientAddress)
+	if err != nil {
+		return SignInResult{}, err
 	}
-	return result, err
+	return result, nil
 }
 
 type PasskeySummary struct {
+	Generation string `json:"generation"`
 	ID         int64  `json:"id"`
 	Name       string `json:"name"`
 	CreatedAt  string `json:"createdAt"`
@@ -344,7 +393,7 @@ type PasskeySummary struct {
 }
 
 func (s *Service) ListPasskeys(ctx context.Context, userID int64) ([]PasskeySummary, error) {
-	rows, err := s.store.Database.QueryContext(ctx, `SELECT id, name, created_at, coalesce(last_used_at, '') FROM passkeys WHERE user_id = ? ORDER BY created_at`, userID)
+	rows, err := s.store.Database.QueryContext(ctx, `SELECT generation, id, name, created_at, coalesce(last_used_at, '') FROM passkeys WHERE user_id = ? ORDER BY created_at`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -352,7 +401,7 @@ func (s *Service) ListPasskeys(ctx context.Context, userID int64) ([]PasskeySumm
 	passkeys := []PasskeySummary{}
 	for rows.Next() {
 		var summary PasskeySummary
-		if err := rows.Scan(&summary.ID, &summary.Name, &summary.CreatedAt, &summary.LastUsedAt); err != nil {
+		if err := rows.Scan(&summary.Generation, &summary.ID, &summary.Name, &summary.CreatedAt, &summary.LastUsedAt); err != nil {
 			return nil, err
 		}
 		passkeys = append(passkeys, summary)
@@ -360,19 +409,19 @@ func (s *Service) ListPasskeys(ctx context.Context, userID int64) ([]PasskeySumm
 	return passkeys, rows.Err()
 }
 
-func (s *Service) RenamePasskey(ctx context.Context, principal Principal, passkeyID int64, name string) error {
-	_, err := s.store.Database.ExecContext(ctx, `UPDATE passkeys SET name = ? WHERE id = ? AND user_id = ?`, cleanPasskeyName(name), passkeyID, principal.UserID)
-	return err
+func (s *Service) RenamePasskey(ctx context.Context, principal Principal, passkeyID int64, generation, name string) error {
+	return s.store.Database.QueryRowContext(ctx, `UPDATE passkeys SET name = ?
+		WHERE id = ? AND user_id = ? AND generation = ? RETURNING id`,
+		cleanPasskeyName(name), passkeyID, principal.UserID, generation).Scan(&passkeyID)
 }
 
-func (s *Service) RemovePasskey(ctx context.Context, principal Principal, passkeyID int64) error {
+func (s *Service) RemovePasskey(ctx context.Context, principal Principal, passkeyID int64, generation string) error {
 	return s.store.Transaction(ctx, func(transaction *sql.Tx) error {
-		result, err := transaction.ExecContext(ctx, `DELETE FROM passkeys WHERE id = ? AND user_id = ?`, passkeyID, principal.UserID)
+		err := transaction.QueryRowContext(ctx, `DELETE FROM passkeys
+			WHERE id = ? AND user_id = ? AND generation = ? RETURNING id`,
+			passkeyID, principal.UserID, generation).Scan(&passkeyID)
 		if err != nil {
 			return err
-		}
-		if changed, _ := result.RowsAffected(); changed != 1 {
-			return sql.ErrNoRows
 		}
 		return audit.Record(ctx, transaction, principal.HouseholdID, principal.UserID, audit.PasskeyRemoved, "")
 	})

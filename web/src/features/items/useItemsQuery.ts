@@ -1,7 +1,25 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import type { ItemQuery } from "../../api/endpoints";
 import { itemsApi } from "../../api/endpoints";
 import type { ItemSummary } from "../../api/types";
+
+// An Undo toast can outlive the page that created it. Notify whichever
+// list is mounted now, including its room totals and navigation.
+let version = 0;
+const listeners = new Set<() => void>();
+function subscribe(listener: () => void) {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+function currentVersion() {
+  return version;
+}
+function reload() {
+  version++;
+  for (const listener of listeners) listener();
+}
 
 interface Result {
   key: string;
@@ -21,7 +39,7 @@ function isAbort(error: unknown) {
  */
 export function useItemsQuery(query: ItemQuery) {
   const [result, setResult] = useState<Result | null>(null);
-  const [reloadCount, setReloadCount] = useState(0);
+  const reloadCount = useSyncExternalStore(subscribe, currentVersion);
   const [loadingMore, setLoadingMore] = useState(false);
   const key = `${JSON.stringify(query)}#${reloadCount}`;
 
@@ -29,17 +47,18 @@ export function useItemsQuery(query: ItemQuery) {
     const controller = new AbortController();
     itemsApi
       .list(query, controller.signal)
-      .then((page) =>
+      .then((page) => {
+        if (controller.signal.aborted) return;
         setResult({
           key,
           items: page.items,
           total: page.total,
           nextCursor: page.nextCursor,
           failed: false,
-        }),
-      )
+        });
+      })
       .catch((error: unknown) => {
-        if (isAbort(error)) {
+        if (controller.signal.aborted || isAbort(error)) {
           return;
         }
         setResult({ key, items: [], total: 0, failed: true });
@@ -75,8 +94,6 @@ export function useItemsQuery(query: ItemQuery) {
     }
   }, [current, query, key]);
 
-  const reload = useCallback(() => setReloadCount((count) => count + 1), []);
-
   return {
     items: current?.items ?? [],
     total: current?.total ?? 0,
@@ -85,6 +102,7 @@ export function useItemsQuery(query: ItemQuery) {
     failed: current?.failed ?? false,
     loadingMore,
     loadMore,
+    version: reloadCount,
     reload,
   };
 }

@@ -9,6 +9,7 @@ import { COMMON } from "../../constants/copy";
 import { SINGLE_QUANTITY } from "../../constants/limits";
 import { fieldErrors, formErrorMessage } from "../account/errors";
 import { UNITS_COPY } from "./copy";
+import { useRetainedItem } from "../trash/retained";
 import styles from "./ItemDetail.module.css";
 
 const emptyUnit: UnitInput = { label: "", serialNumber: "" };
@@ -90,6 +91,7 @@ export function UnitIdentifiers({
   units,
   onChanged,
 }: UnitIdentifiersProps) {
+  const readOnly = useRetainedItem();
   const [editing, setEditing] = useState<number | "new" | null>(null);
   const [removeError, setRemoveError] = useState("");
   const singleUnit = quantity <= SINGLE_QUANTITY && units.length === 0;
@@ -150,18 +152,22 @@ export function UnitIdentifiers({
                       </code>
                     )}
                   </div>
-                  <IconButton
-                    label={UNITS_COPY.edit(name)}
-                    onClick={() => setEditing(unit.id)}
-                  >
-                    <Pencil aria-hidden="true" />
-                  </IconButton>
-                  <IconButton
-                    label={UNITS_COPY.remove(name)}
-                    onClick={() => remove(unit)}
-                  >
-                    <Trash2 aria-hidden="true" />
-                  </IconButton>
+                  {!readOnly && (
+                    <IconButton
+                      label={UNITS_COPY.edit(name)}
+                      onClick={() => setEditing(unit.id)}
+                    >
+                      <Pencil aria-hidden="true" />
+                    </IconButton>
+                  )}
+                  {!readOnly && (
+                    <IconButton
+                      label={UNITS_COPY.remove(name)}
+                      onClick={() => remove(unit)}
+                    >
+                      <Trash2 aria-hidden="true" />
+                    </IconButton>
+                  )}
                 </li>
               );
             })}
@@ -173,7 +179,7 @@ export function UnitIdentifiers({
         {editing !== "new" && allIdentified && (
           <p className="muted small">{UNITS_COPY.allIdentified}</p>
         )}
-        {editing !== "new" && !allIdentified && (
+        {editing !== "new" && !readOnly && !allIdentified && (
           <div>
             <Button
               compact

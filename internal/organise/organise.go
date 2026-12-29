@@ -187,7 +187,7 @@ func (s *Service) Create(ctx context.Context, transaction *sql.Tx, householdID i
 	return Reference{ID: identifier, Name: name}, nil
 }
 
-// Rename renames a grouping and reindexes its items inside transaction.
+// Rename invalidates open item forms only when the displayed name changes.
 func (s *Service) Rename(ctx context.Context, transaction *sql.Tx, householdID int64, kind string, groupID int64, name string) (Reference, error) {
 	_, definition, err := definitionFor(kind)
 	if err != nil {
@@ -197,17 +197,32 @@ func (s *Service) Rename(ctx context.Context, transaction *sql.Tx, householdID i
 	if err != nil {
 		return Reference{}, err
 	}
-	result, err := transaction.ExecContext(ctx, `UPDATE `+definition.table+` SET name = ? WHERE id = ? AND household_id = ?`, name, groupID, householdID)
-	if store.IsUniqueViolation(err) {
-		return Reference{}, ErrDuplicateName
+	var previous string
+	err = transaction.QueryRowContext(ctx, `SELECT name FROM `+definition.table+` WHERE id = ? AND household_id = ?`, groupID, householdID).Scan(&previous)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Reference{}, httpapi.ErrNotFound
 	}
 	if err != nil {
 		return Reference{}, err
 	}
-	if changed, _ := result.RowsAffected(); changed != 1 {
-		return Reference{}, httpapi.ErrNotFound
+	// Group names use NOCASE in SQLite. A case-only rename is still visible
+	// in the item editor, whereas resubmitting a cleaned name is a no-op.
+	ref := Reference{ID: groupID, Name: name}
+	if previous == name {
+		return ref, nil
 	}
-	return Reference{ID: groupID, Name: name}, s.reindexGroup(ctx, transaction, definition, groupID)
+	result, err := transaction.ExecContext(ctx, `UPDATE `+definition.table+` SET name = ? WHERE id = ? AND household_id = ?`, name, groupID, householdID)
+	if store.IsUniqueViolation(err) {
+		return Reference{}, ErrDuplicateName
+	}
+	if err := requireChanged(result, err); err != nil {
+		return Reference{}, err
+	}
+	affected, err := updateMembers(ctx, transaction, definition, householdID, groupID, 0)
+	if err != nil {
+		return Reference{}, err
+	}
+	return ref, s.reindexItems(ctx, transaction, affected)
 }
 
 // Delete removes a grouping. Its items are left unassigned, or moved to
@@ -218,26 +233,15 @@ func (s *Service) Delete(ctx context.Context, householdID int64, kind string, gr
 		return err
 	}
 	return s.store.Transaction(ctx, func(transaction *sql.Tx) error {
-		affected, err := s.memberIDs(ctx, transaction, definition, groupID)
+		// Capture members before deleting the group clears their foreign keys
+		// or removes the membership rows. Reindex after those changes.
+		affected, err := updateMembers(ctx, transaction, definition, householdID, groupID, reassignTo)
 		if err != nil {
 			return err
-		}
-		if reassignTo != 0 && definition.itemColumn != "" {
-			if err := ownsGroup(ctx, transaction, definition, householdID, reassignTo); err != nil {
-				return err
-			}
-			_, err := transaction.ExecContext(ctx, `UPDATE items SET `+definition.itemColumn+` = ?, revision = revision + 1, updated_at = ? WHERE `+definition.itemColumn+` = ? AND household_id = ?`,
-				reassignTo, store.Now(), groupID, householdID)
-			if err != nil {
-				return err
-			}
 		}
 		result, err := transaction.ExecContext(ctx, `DELETE FROM `+definition.table+` WHERE id = ? AND household_id = ?`, groupID, householdID)
-		if err != nil {
+		if err := requireChanged(result, err); err != nil {
 			return err
-		}
-		if changed, _ := result.RowsAffected(); changed != 1 {
-			return httpapi.ErrNotFound
 		}
 		return s.reindexItems(ctx, transaction, affected)
 	})
@@ -252,9 +256,21 @@ func ownsGroup(ctx context.Context, transaction *sql.Tx, definition kindDefiniti
 	return err
 }
 
-func (s *Service) memberIDs(ctx context.Context, transaction *sql.Tx, definition kindDefinition, groupID int64) ([]int64, error) {
-	query := strings.Replace(itemMembership(definition), "g.id", "?", 1)
-	rows, err := transaction.QueryContext(ctx, query, groupID)
+// updateMembers advances each affected revision once, including when moving
+// members to another group. RETURNING gives the indexer exactly those items.
+func updateMembers(ctx context.Context, transaction *sql.Tx, definition kindDefinition, householdID, groupID, reassignTo int64) ([]int64, error) {
+	changes := `revision = revision + 1, updated_at = ?`
+	args := []any{store.Now()}
+	if reassignTo != 0 && definition.itemColumn != "" {
+		if err := ownsGroup(ctx, transaction, definition, householdID, reassignTo); err != nil {
+			return nil, err
+		}
+		changes += `, ` + definition.itemColumn + ` = ?`
+		args = append(args, reassignTo)
+	}
+	membership := strings.Replace(itemMembership(definition), "g.id", "?", 1)
+	rows, err := transaction.QueryContext(ctx, `UPDATE items SET `+changes+`
+		WHERE household_id = ? AND id IN (`+membership+`) RETURNING id`, append(args, householdID, groupID)...)
 	if err != nil {
 		return nil, err
 	}
@@ -268,14 +284,6 @@ func (s *Service) memberIDs(ctx context.Context, transaction *sql.Tx, definition
 		identifiers = append(identifiers, identifier)
 	}
 	return identifiers, rows.Err()
-}
-
-func (s *Service) reindexGroup(ctx context.Context, transaction *sql.Tx, definition kindDefinition, groupID int64) error {
-	identifiers, err := s.memberIDs(ctx, transaction, definition, groupID)
-	if err != nil {
-		return err
-	}
-	return s.reindexItems(ctx, transaction, identifiers)
 }
 
 func (s *Service) reindexItems(ctx context.Context, transaction *sql.Tx, identifiers []int64) error {

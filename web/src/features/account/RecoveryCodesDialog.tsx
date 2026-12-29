@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { Copy, Download } from "lucide-react";
 import { Button } from "../../components/Button";
 import { RECOVERY_CODES_FILENAME, PLAIN_TEXT_TYPE } from "./constants";
@@ -21,33 +21,30 @@ function downloadCodes(codes: string[]) {
 export function RecoveryCodesDialog({
   codes,
   onDone,
+  children,
 }: {
-  codes: string[] | null;
+  codes: string[];
   onDone: () => void;
+  children?: ReactNode;
 }) {
   const [saved, setSaved] = useState(false);
   const { copied, copy } = useCopied();
 
-  const done = () => {
-    setSaved(false);
-    onDone();
-  };
-
   return (
     <PersistentDialog
-      open={codes !== null}
+      open
       locked={!saved}
       title={RECOVERY_COPY.dialogTitle}
-      onClose={done}
+      onClose={onDone}
       footer={
-        <Button variant="primary" disabled={!saved} onClick={done}>
+        <Button variant="primary" disabled={!saved} onClick={onDone}>
           {RECOVERY_COPY.done}
         </Button>
       }
     >
       <p className="muted">{RECOVERY_COPY.dialogText}</p>
       <ol className={styles.codeList} aria-label={RECOVERY_COPY.listLabel}>
-        {codes?.map((code) => (
+        {codes.map((code) => (
           <li key={code}>
             <code>{code}</code>
           </li>
@@ -57,18 +54,19 @@ export function RecoveryCodesDialog({
         <Button
           compact
           icon={<Download aria-hidden="true" />}
-          onClick={() => downloadCodes(codes ?? [])}
+          onClick={() => downloadCodes(codes)}
         >
           {RECOVERY_COPY.download}
         </Button>
         <Button
           compact
           icon={<Copy aria-hidden="true" />}
-          onClick={() => copy((codes ?? []).join("\n"))}
+          onClick={() => copy(codes.join("\n"))}
         >
           {copied ? RECOVERY_COPY.copied : RECOVERY_COPY.copy}
         </Button>
       </div>
+      {children}
       <label className={styles.checkbox}>
         <input
           type="checkbox"

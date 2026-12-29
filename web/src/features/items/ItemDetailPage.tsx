@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Camera, FileText, Pencil } from "lucide-react";
 import {
   Link,
@@ -26,22 +26,24 @@ import { useToast } from "../../components/Toast";
 import { PageHeader } from "../../components/shell/PageHeader";
 import { COMMON, ERRORS } from "../../constants/copy";
 import { ROUTES } from "../../constants/routes";
-import type { ManualItemState } from "../add/manualState";
+import { hasPurchaseId, type ManualItemState } from "../add/manualState";
 import { UPLOAD_COPY } from "../attachments/copy";
-import { DropZone } from "../attachments/DropZone";
-import { useUploads } from "../attachments/useUploads";
+import { DropZone, FileRefreshNotice } from "../attachments/DropZone";
+import { useLinkedUploads } from "../attachments/useLinkedUploads";
 import { useSession } from "../../session/SessionContext";
 import { ItemEditor, type EditConflict } from "./ItemEditor";
 import { ItemFacts } from "./ItemFacts";
 import { CompatibleParts } from "./CompatibleParts";
 import { UnitIdentifiers } from "./UnitIdentifiers";
-import { ItemHistory } from "./ItemHistory";
+import { CurrentFieldSources, ItemHistory } from "./ItemHistory";
 import { inputFromItem, sameInput } from "./itemInput";
 import { DETAIL_COPY } from "./itemsCopy";
 import { itemDetailState } from "./navigationState";
 import { PhotoGallery } from "./PhotoGallery";
 import { useItem, useItemHistory } from "./useItem";
 import { useTrashItem } from "./useTrashItem";
+import { RetainedItem } from "../trash/retained";
+import { RestoreNotice } from "../trash/RestoreNotice";
 import styles from "./ItemDetail.module.css";
 
 type Mode = "view" | "edit";
@@ -99,12 +101,12 @@ export function ItemDetailPage() {
     );
   }
   return (
-    <ItemDetail
-      key={item.id}
-      item={item}
-      onItemChange={replace}
-      reload={reload}
-    />
+    <RetainedItem.Provider
+      value={Boolean(item.deletedAt)}
+      key={`${item.id}:${Boolean(item.deletedAt)}`}
+    >
+      <ItemDetail item={item} onItemChange={replace} reload={reload} />
+    </RetainedItem.Provider>
   );
 }
 
@@ -118,12 +120,15 @@ function ItemDetail({ item, onItemChange, reload }: ItemDetailProps) {
   const navigate = useNavigate();
   const incoming = itemDetailState(useLocation().state);
   const { account } = useSession();
+  const readOnly = Boolean(item.deletedAt);
   const { notify } = useToast();
   const trashItem = useTrashItem();
   const currency = item.pricePaid?.currency ?? account?.currency ?? "";
   const history = useItemHistory(item.id, item.revision);
 
-  const [mode, setMode] = useState<Mode>(incoming.edit ? "edit" : "view");
+  const [mode, setMode] = useState<Mode>(
+    !readOnly && incoming.edit ? "edit" : "view",
+  );
   const [savedToken, setSavedToken] = useState<number | null>(
     incoming.saved ? 1 : null,
   );
@@ -270,21 +275,7 @@ function ItemDetail({ item, onItemChange, reload }: ItemDetailProps) {
       }),
     );
 
-  const itemIdentifier = item.id;
-  // Rejects only when the file was not added, so the upload row can offer
-  // Retry; a failed refresh afterwards is reported on its own.
-  const linkUpload = useCallback(
-    (attachment: Attachment) =>
-      itemsApi
-        .linkAttachments(itemIdentifier, [attachment.id])
-        .then(() =>
-          reload().catch(() =>
-            notify({ title: UPLOAD_COPY.refreshFailed, tone: "error" }),
-          ),
-        ),
-    [itemIdentifier, reload, notify],
-  );
-  const uploads = useUploads(linkUpload);
+  const uploads = useLinkedUploads(item, reload);
 
   const trash = () =>
     trashItem(item.id, {
@@ -299,9 +290,11 @@ function ItemDetail({ item, onItemChange, reload }: ItemDetailProps) {
     );
   };
 
+  const canSharePurchase = hasPurchaseId(item.purchaseId);
   const addFromPurchase = () => {
     const state: ManualItemState = {
       purchaseId: item.purchaseId,
+      purchaseCreatedAt: item.purchaseCreatedAt,
       purchaseItemName: item.name,
       seller: item.seller,
       orderReference: item.orderReference,
@@ -338,28 +331,35 @@ function ItemDetail({ item, onItemChange, reload }: ItemDetailProps) {
           </span>
         }
         aside={
-          <>
-            <SavedBadge visibleSince={savedToken} />
-            <OverflowMenu
-              label={DETAIL_COPY.itemActions}
-              actions={[
-                {
-                  label: DETAIL_COPY.addFromPurchase,
-                  onSelect: addFromPurchase,
-                },
-                { label: DETAIL_COPY.history, onSelect: showHistory },
-                {
-                  label: DETAIL_COPY.moveToTrash,
-                  onSelect: trash,
-                  tone: "danger",
-                },
-              ]}
-            />
-          </>
+          !readOnly && (
+            <>
+              <SavedBadge visibleSince={savedToken} />
+              <OverflowMenu
+                label={DETAIL_COPY.itemActions}
+                actions={[
+                  ...(canSharePurchase
+                    ? [
+                        {
+                          label: DETAIL_COPY.addFromPurchase,
+                          onSelect: addFromPurchase,
+                        },
+                      ]
+                    : []),
+                  { label: DETAIL_COPY.history, onSelect: showHistory },
+                  {
+                    label: DETAIL_COPY.moveToTrash,
+                    onSelect: trash,
+                    tone: "danger",
+                  },
+                ]}
+              />
+            </>
+          )
         }
       />
 
-      {showDuplicates && (
+      {readOnly && <RestoreNotice id={item.id} reload={reload} />}
+      {!readOnly && showDuplicates && (
         <div className={styles.notice} role="status">
           <p>
             {DETAIL_COPY.duplicatesLead}{" "}
@@ -383,6 +383,12 @@ function ItemDetail({ item, onItemChange, reload }: ItemDetailProps) {
 
       <div className={styles.layout}>
         <div className={styles.photoColumn}>
+          {uploads.stale && (
+            <FileRefreshNotice
+              refreshing={uploads.refreshing}
+              refresh={uploads.refresh}
+            />
+          )}
           {item.photos.length > 0 ? (
             <PhotoGallery
               photos={item.photos}
@@ -391,42 +397,48 @@ function ItemDetail({ item, onItemChange, reload }: ItemDetailProps) {
               onSetMain={setMainPhoto}
               onRemove={removePhoto}
               addControl={
-                <DropZone
-                  kind="photo"
-                  variant="tile"
-                  title={DETAIL_COPY.addPhotos}
-                  formats={UPLOAD_COPY.photoFormats}
-                  icon={<Camera aria-hidden="true" />}
-                  uploads={uploads.uploads}
-                  onFiles={uploads.add}
-                  onRetry={uploads.retry}
-                  onRemove={uploads.remove}
-                />
+                !readOnly && (
+                  <DropZone
+                    kind="photo"
+                    variant="tile"
+                    title={DETAIL_COPY.addPhotos}
+                    formats={UPLOAD_COPY.photoFormats}
+                    icon={<Camera aria-hidden="true" />}
+                    uploads={uploads.uploads}
+                    onFiles={uploads.add}
+                    onRetry={uploads.retry}
+                    onRemove={uploads.remove}
+                  />
+                )
               }
             />
           ) : (
+            !readOnly && (
+              <DropZone
+                kind="photo"
+                title={UPLOAD_COPY.addPhoto}
+                formats={UPLOAD_COPY.photoFormats}
+                icon={<Camera aria-hidden="true" />}
+                uploads={uploads.uploads}
+                onFiles={uploads.add}
+                onRetry={uploads.retry}
+                onRemove={uploads.remove}
+              />
+            )
+          )}
+          {!readOnly && (
             <DropZone
-              kind="photo"
-              title={UPLOAD_COPY.addPhoto}
-              formats={UPLOAD_COPY.photoFormats}
-              icon={<Camera aria-hidden="true" />}
+              kind="document"
+              variant="tile"
+              title={DETAIL_COPY.addDocuments}
+              formats={UPLOAD_COPY.documentFormats}
+              icon={<FileText aria-hidden="true" />}
               uploads={uploads.uploads}
               onFiles={uploads.add}
               onRetry={uploads.retry}
               onRemove={uploads.remove}
             />
           )}
-          <DropZone
-            kind="document"
-            variant="tile"
-            title={DETAIL_COPY.addDocuments}
-            formats={UPLOAD_COPY.documentFormats}
-            icon={<FileText aria-hidden="true" />}
-            uploads={uploads.uploads}
-            onFiles={uploads.add}
-            onRetry={uploads.retry}
-            onRemove={uploads.remove}
-          />
         </div>
 
         <div className={styles.factsColumn}>
@@ -446,22 +458,27 @@ function ItemDetail({ item, onItemChange, reload }: ItemDetailProps) {
             />
           ) : (
             <>
-              <div className={styles.editRow}>
-                <Button
-                  variant="outline-accent"
-                  compact
-                  icon={<Pencil aria-hidden="true" />}
-                  onClick={startEdit}
-                >
-                  {DETAIL_COPY.edit}
-                </Button>
-              </div>
+              {!readOnly && (
+                <div className={styles.editRow}>
+                  <Button
+                    variant="outline-accent"
+                    compact
+                    icon={<Pencil aria-hidden="true" />}
+                    onClick={startEdit}
+                  >
+                    {DETAIL_COPY.edit}
+                  </Button>
+                </div>
+              )}
               <ItemFacts
                 item={item}
                 currency={currency}
                 onEdit={startEdit}
                 onSavePrice={savePrice}
               />
+              {!readOnly && !canSharePurchase && (
+                <p className="muted small">{DETAIL_COPY.purchaseHint}</p>
+              )}
             </>
           )}
           <UnitIdentifiers
@@ -481,10 +498,20 @@ function ItemDetail({ item, onItemChange, reload }: ItemDetailProps) {
               summary={DETAIL_COPY.history}
               defaultOpen={historyOpenCount > 0}
             >
-              <ItemHistory
-                revisions={history.revisions}
-                loading={history.loading}
-              />
+              <CurrentFieldSources item={item} />
+              {history.failed ? (
+                <div role="alert">
+                  <p>{DETAIL_COPY.historyFailed}</p>
+                  <Button compact onClick={history.retry}>
+                    {COMMON.retry}
+                  </Button>
+                </div>
+              ) : (
+                <ItemHistory
+                  revisions={history.revisions}
+                  loading={history.loading}
+                />
+              )}
             </Disclosure>
           </div>
         </div>

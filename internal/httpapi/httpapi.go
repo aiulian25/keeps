@@ -26,7 +26,7 @@ const (
 	contentTypeJSON        = "application/json; charset=utf-8"
 	internalErrorCode      = "internal_error"
 	internalErrorMessage   = "Something went wrong on the server. Please try again."
-	contentSecurityPolicy  = "default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+	contentSecurityPolicy  = "default-src 'self'; img-src 'self' blob: data:; style-src 'self'; script-src 'self'; connect-src 'self'; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 	strictTransportHeader  = "max-age=31536000"
 	permissionsPolicyValue = "camera=(self), microphone=(), geolocation=(), payment=(), usb=()"
 )

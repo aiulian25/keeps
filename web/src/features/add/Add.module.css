@@ -70,6 +70,7 @@
 .notes {
   display: grid;
   gap: var(--space-1);
+  overflow-wrap: anywhere;
 }
 
 .zones {

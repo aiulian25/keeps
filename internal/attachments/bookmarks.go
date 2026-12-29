@@ -106,7 +106,7 @@ func (s *Service) bookmarkRoutes(handle func(pattern string, handler httpapi.Han
 			return err
 		}
 		householdID := auth.PrincipalFromRequest(request).HouseholdID
-		err = s.store.Transaction(request.Context(), func(transaction *sql.Tx) error {
+		err = s.editAttachment(request.Context(), householdID, attachmentID, func(transaction *sql.Tx) error {
 			if err := ownedDocument(request.Context(), transaction, householdID, attachmentID); err != nil {
 				return err
 			}
@@ -139,13 +139,20 @@ func (s *Service) bookmarkRoutes(handle func(pattern string, handler httpapi.Han
 		if err != nil {
 			return errBookmarkNotFound
 		}
-		result, err := s.store.Database.ExecContext(request.Context(), `DELETE FROM document_bookmarks WHERE id = ? AND attachment_id = ? AND household_id = ?`,
-			bookmarkID, attachmentID, auth.PrincipalFromRequest(request).HouseholdID)
+		householdID := auth.PrincipalFromRequest(request).HouseholdID
+		err = s.editAttachment(request.Context(), householdID, attachmentID, func(tx *sql.Tx) error {
+			result, err := tx.ExecContext(request.Context(), `DELETE FROM document_bookmarks WHERE id = ? AND attachment_id = ? AND household_id = ?`,
+				bookmarkID, attachmentID, householdID)
+			if err != nil {
+				return err
+			}
+			if changed, _ := result.RowsAffected(); changed != 1 {
+				return errBookmarkNotFound
+			}
+			return nil
+		})
 		if err != nil {
 			return err
-		}
-		if changed, _ := result.RowsAffected(); changed != 1 {
-			return errBookmarkNotFound
 		}
 		writer.WriteHeader(http.StatusNoContent)
 		return nil

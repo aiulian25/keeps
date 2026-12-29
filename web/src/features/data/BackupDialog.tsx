@@ -1,3 +1,4 @@
+import { usePreparedDownload } from "./usePreparedDownload";
 import { useId, useState, type FormEvent } from "react";
 import type { PreparedFile } from "../../api/types";
 import { TriangleAlert } from "lucide-react";
@@ -7,14 +8,14 @@ import { FormError, PasswordField } from "../../components/form/Field";
 import { COMMON } from "../../constants/copy";
 import { BACKUP_PASSPHRASE_MINIMUM } from "../../constants/limits";
 import { fieldErrors, formErrorMessage } from "../account/errors";
-import { BACKUP_COPY } from "./copy";
+import { BACKUP_COPY, EXPORT_COPY, DATA_COPY } from "./copy";
 import { MissingFilesList } from "./MissingFilesList";
 import styles from "./Data.module.css";
 
 interface BackupDialogProps {
   open: boolean;
   onPrepare: (passphrase: string) => Promise<PreparedFile>;
-  onDownload: (prepared: PreparedFile) => void;
+  onDownload: (prepared: PreparedFile) => Promise<void>;
   onClose: () => void;
 }
 
@@ -41,71 +42,69 @@ export function BackupDialog({
     passphrase?: string;
     confirmation?: string;
   }>({});
-  const [error, setError] = useState<unknown>(null);
-  const [busy, setBusy] = useState(false);
-  const [incomplete, setIncomplete] = useState<PreparedFile | null>(null);
+  const {
+    pending,
+    busy,
+    error,
+    close,
+    submit: deliver,
+  } = usePreparedDownload(
+    () => onPrepare(passphrase),
+    onDownload,
+    () => {
+      setPassphrase("");
+      setConfirmation("");
+      setProblems({});
+      onClose();
+    },
+  );
 
-  const close = () => {
-    setIncomplete(null);
-    setPassphrase("");
-    setConfirmation("");
-    setProblems({});
-    setError(null);
-    onClose();
-  };
-
-  const submit = async (event: FormEvent) => {
+  const submit = (event: FormEvent) => {
     event.preventDefault();
     const found = validate(passphrase, confirmation);
     setProblems(found);
-    setError(null);
-    if (Object.keys(found).length > 0) {
-      return;
-    }
-    setBusy(true);
-    try {
-      const prepared = await onPrepare(passphrase);
-      if (!prepared.complete) {
-        setIncomplete(prepared);
-        return;
-      }
-      onDownload(prepared);
-      close();
-    } catch (caught) {
-      setError(caught);
-    } finally {
-      setBusy(false);
-    }
+    if (Object.keys(found).length === 0) void deliver();
   };
 
-  const downloadAnyway = () => {
-    if (incomplete) {
-      onDownload(incomplete);
-    }
-    close();
-  };
-
-  if (incomplete) {
+  if (pending) {
     return (
       <Dialog
         open={open}
-        title={BACKUP_COPY.incompleteTitle}
+        dismissible={!busy}
+        title={
+          pending.complete ? BACKUP_COPY.title : BACKUP_COPY.incompleteTitle
+        }
         onClose={close}
         footer={
           <>
-            <Button onClick={close}>{COMMON.cancel}</Button>
-            <Button variant="primary" onClick={downloadAnyway}>
-              {BACKUP_COPY.downloadAnyway}
+            <Button disabled={busy} onClick={close}>
+              {COMMON.cancel}
+            </Button>
+            <Button variant="primary" busy={busy} onClick={deliver}>
+              {pending.complete
+                ? EXPORT_COPY.download
+                : BACKUP_COPY.downloadAnyway}
             </Button>
           </>
         }
       >
         <div className="stack">
-          <p className={styles.warning} role="alert">
-            <TriangleAlert aria-hidden="true" />
-            {BACKUP_COPY.incompleteText(incomplete.missingFiles.length)}
+          <FormError message={formErrorMessage(error, [])} />
+          <p>
+            {pending.filename} ·{" "}
+            {DATA_COPY.availableUntil(
+              new Date(pending.expiresAt).toLocaleTimeString(),
+            )}
           </p>
-          <MissingFilesList files={incomplete.missingFiles} />
+          {!pending.complete && (
+            <>
+              <p className={styles.warning} role="alert">
+                <TriangleAlert aria-hidden="true" />
+                {BACKUP_COPY.incompleteText(pending.missingFiles.length)}
+              </p>
+              <MissingFilesList files={pending.missingFiles} />
+            </>
+          )}
         </div>
       </Dialog>
     );
@@ -114,11 +113,14 @@ export function BackupDialog({
   return (
     <Dialog
       open={open}
+      dismissible={!busy}
       title={BACKUP_COPY.title}
       onClose={close}
       footer={
         <>
-          <Button onClick={close}>{COMMON.cancel}</Button>
+          <Button disabled={busy} onClick={close}>
+            {COMMON.cancel}
+          </Button>
           <Button
             type="submit"
             form={formId}

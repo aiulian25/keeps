@@ -10,7 +10,10 @@ import { formatDay, formatMoney, formatPurchaseDate } from "./itemFormat";
 import { DETAIL_COPY } from "./itemsCopy";
 import styles from "./ItemDetail.module.css";
 
-type ComparableField = Exclude<keyof ItemInput, "purchaseId" | "attachmentIds">;
+type ComparableField = Exclude<
+  keyof ItemInput,
+  "purchaseId" | "purchaseCreatedAt" | "attachmentIds" | "attachmentTokens"
+>;
 
 // A Record, so every editable field must be listed: one left out here
 // would silently lose the person's version in a conflict.

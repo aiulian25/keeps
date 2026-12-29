@@ -69,17 +69,27 @@ func loadConfiguration() (config.Configuration, error) {
 	return config.Load(os.LookupEnv)
 }
 
-func openApplication(ctx context.Context) (*server.Application, error) {
+// Online commands must release their database handles before a restore can
+// begin. Unlike serve, they do not hold the long-lived instance lock.
+func openOnlineApplication(ctx context.Context) (*server.Application, func(), error) {
 	configuration, err := loadConfiguration()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	release, err := server.AcquireOnlineLock(configuration.DataDirectory)
+	if err != nil {
+		return nil, nil, err
 	}
 	application, err := server.Open(ctx, configuration)
 	if err != nil {
-		return nil, err
+		release()
+		return nil, nil, err
 	}
 	application.Version = version
-	return application, nil
+	return application, func() {
+		application.Close()
+		release()
+	}, nil
 }
 
 func serve() error {
@@ -94,11 +104,12 @@ func serve() error {
 		return err
 	}
 	defer release()
-	application, err := openApplication(ctx)
+	application, err := server.Open(ctx, configuration)
 	if err != nil {
 		return err
 	}
 	defer application.Close()
+	application.Version = version
 	return application.Run(ctx)
 }
 
@@ -125,11 +136,11 @@ func healthcheck() error {
 
 func bootstrapCode() error {
 	ctx := context.Background()
-	application, err := openApplication(ctx)
+	application, closeApplication, err := openOnlineApplication(ctx)
 	if err != nil {
 		return err
 	}
-	defer application.Close()
+	defer closeApplication()
 	code, err := application.Auth.EnsureSetupCode(ctx, true)
 	if errors.Is(err, auth.ErrAlreadyClaimed) {
 		return errors.New("this Keeps is already set up; use 'keeps recover-admin' if you lost access")

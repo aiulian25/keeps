@@ -127,6 +127,8 @@
 }
 
 .bookmarkList {
+  max-height: 30dvh;
+  overflow-y: auto;
   display: flex;
   flex-wrap: wrap;
   gap: var(--space-2);
@@ -137,6 +139,7 @@
 
 .bookmark {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   border: 1px solid var(--color-border);
   border-radius: var(--radius);
@@ -159,8 +162,14 @@
 
 .bookmarkJump:disabled {
   color: var(--color-text-muted);
-  text-decoration: line-through;
   cursor: not-allowed;
+}
+
+.bookmarkReason {
+  flex-basis: 100%;
+  padding: 0 var(--space-2) var(--space-1);
+  color: var(--color-text-muted);
+  font-size: var(--font-size-label);
 }
 
 .bookmarkJump svg,

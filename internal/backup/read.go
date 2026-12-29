@@ -15,16 +15,9 @@ import (
 	"regexp"
 
 	"filippo.io/age"
-
-	"github.com/aiulian25/keeps/internal/config"
-	"github.com/aiulian25/keeps/internal/store"
 )
 
-const (
-	maximumManifestBytes = 64 << 20
-	maximumKeyBytes      = 1 << 10
-	stagedDirectoryMode  = 0o700
-)
+const stagedDirectoryMode = 0o700
 
 // allowedEntry is the only shape an archive path may have. Anything else
 // (absolute paths, "..", unexpected names) rejects the whole archive.
@@ -33,15 +26,17 @@ var allowedEntry = regexp.MustCompile(`^(manifest\.json|keeps\.db|keys/instance\
 var (
 	ErrWrongSecret     = errors.New("backup_wrong_secret")
 	ErrDamaged         = errors.New("backup_damaged")
+	ErrInvalidKey      = fmt.Errorf("%w: instance key has the wrong length", ErrDamaged)
 	ErrIncompatible    = errors.New("backup_incompatible")
 	ErrUnsafeEntry     = errors.New("backup_unsafe_entry")
 	ErrArchiveTooLarge = errors.New("backup_too_large")
+	ErrDestination     = errors.New("backup extraction storage error")
 )
 
 // Read decrypts and fully validates an archive. When extractTo is not empty
 // every file is written there; nothing outside extractTo is ever touched.
 func Read(ctx context.Context, source io.Reader, identity age.Identity, extractTo string) (Manifest, error) {
-	return read(ctx, source, identity, extractTo, extractEverything)
+	return newArchiveBudget().read(ctx, source, identity, extractTo, extractEverything)
 }
 
 func extractEverything(string) bool { return true }
@@ -50,7 +45,7 @@ func extractDatabaseOnly(name string) bool { return name == databasePath }
 
 // read is Read with a choice of which entries to write to extractTo; every
 // entry is still read and checked against the manifest.
-func read(ctx context.Context, source io.Reader, identity age.Identity, extractTo string, extract func(name string) bool) (Manifest, error) {
+func (budget archiveBudget) read(ctx context.Context, source io.Reader, identity age.Identity, extractTo string, extract func(name string) bool) (Manifest, error) {
 	decrypted, err := age.Decrypt(source, identity)
 	if err != nil {
 		return Manifest{}, ErrWrongSecret
@@ -58,14 +53,10 @@ func read(ctx context.Context, source io.Reader, identity age.Identity, extractT
 	archive := tar.NewReader(decrypted)
 	seen := map[string]FileEntry{}
 	var manifest *Manifest
-	var totalBytes int64
 
-	for entries := 0; ; entries++ {
+	for {
 		if err := ctx.Err(); err != nil {
 			return Manifest{}, err
-		}
-		if entries > config.BackupMaximumEntries {
-			return Manifest{}, ErrArchiveTooLarge
 		}
 		header, err := archive.Next()
 		if errors.Is(err, io.EOF) {
@@ -77,15 +68,14 @@ func read(ctx context.Context, source io.Reader, identity age.Identity, extractT
 		match := allowedEntry.FindStringSubmatch(header.Name)
 		isRegular := header.Typeflag == tar.TypeReg
 		shardMatches := match == nil || match[2] == "" || match[2] == match[3][:2]
-		if match == nil || !isRegular || !shardMatches || header.Size < 0 {
+		if match == nil || !isRegular || !shardMatches {
 			return Manifest{}, ErrUnsafeEntry
 		}
 		if _, duplicate := seen[header.Name]; duplicate {
 			return Manifest{}, ErrUnsafeEntry
 		}
-		totalBytes += header.Size
-		if totalBytes > config.BackupMaximumTotalBytes || entryTooLarge(header) {
-			return Manifest{}, ErrArchiveTooLarge
+		if err := budget.consume(header.Name, header.Size); err != nil {
+			return Manifest{}, err
 		}
 
 		if header.Name == manifestPath {
@@ -112,55 +102,75 @@ func read(ctx context.Context, source io.Reader, identity age.Identity, extractT
 	return *manifest, checkManifest(*manifest, seen)
 }
 
-func entryTooLarge(header *tar.Header) bool {
-	switch header.Name {
-	case manifestPath:
-		return header.Size > maximumManifestBytes
-	case keyPath:
-		return header.Size > maximumKeyBytes
-	case databasePath:
-		return false
-	default:
-		return header.Size > config.AttachmentMaximumBytes
-	}
-}
-
-func readManifest(source io.Reader) (*Manifest, error) {
+// The tar reader stops at the end of the size-checked manifest entry.
+func readManifest(source *tar.Reader) (*Manifest, error) {
 	var manifest Manifest
-	if err := json.NewDecoder(io.LimitReader(source, maximumManifestBytes)).Decode(&manifest); err != nil {
+	if err := json.NewDecoder(source).Decode(&manifest); err != nil {
 		return nil, ErrDamaged
 	}
-	if manifest.Format != FormatVersion || manifest.SchemaVersion > store.LatestSchemaVersion() {
+	if !manifest.compatible() {
 		return nil, ErrIncompatible
 	}
 	return &manifest, nil
 }
 
 func copyEntry(archive io.Reader, header *tar.Header, extractTo string) (FileEntry, error) {
-	destination := io.Discard
-	var file *os.File
-	if extractTo != "" {
-		target := filepath.Join(extractTo, filepath.FromSlash(header.Name))
-		if err := os.MkdirAll(filepath.Dir(target), stagedDirectoryMode); err != nil {
-			return FileEntry{}, err
-		}
-		created, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, archiveFileMode)
-		if err != nil {
-			return FileEntry{}, err
-		}
-		file = created
-		destination = file
+	if extractTo == "" {
+		return copyEntryData(archive, header, nil)
 	}
+	target := filepath.Join(extractTo, filepath.FromSlash(header.Name))
+	if err := os.MkdirAll(filepath.Dir(target), stagedDirectoryMode); err != nil {
+		return FileEntry{}, fmt.Errorf("%w: %w", ErrDestination, err)
+	}
+	file, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_EXCL, archiveFileMode)
+	if err != nil {
+		return FileEntry{}, fmt.Errorf("%w: %w", ErrDestination, err)
+	}
+	return copyEntryData(archive, header, file)
+}
+
+type extractedFile interface {
+	io.WriteCloser
+	Sync() error
+}
+
+// io.Copy returns errors from either end of the stream. Mark destination
+// failures at the write so a full disk cannot look like corrupt ciphertext.
+type extractionWriter struct{ io.Writer }
+
+func (w extractionWriter) Write(data []byte) (int, error) {
+	n, err := w.Writer.Write(data)
+	if err == nil && n != len(data) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		return n, fmt.Errorf("%w: %w", ErrDestination, err)
+	}
+	return n, nil
+}
+
+func copyEntryData(archive io.Reader, header *tar.Header, file extractedFile) (FileEntry, error) {
 	hash := sha256.New()
-	written, err := io.Copy(io.MultiWriter(destination, hash), io.LimitReader(archive, header.Size))
+	var destination io.Writer = hash
 	if file != nil {
-		if syncErr := file.Sync(); err == nil {
-			err = syncErr
-		}
-		file.Close()
+		destination = io.MultiWriter(extractionWriter{file}, hash)
 	}
-	if err != nil || written != header.Size {
-		return FileEntry{}, ErrDamaged
+	written, err := io.Copy(destination, io.LimitReader(archive, header.Size))
+	if !errors.Is(err, ErrDestination) && (err != nil || written != header.Size) {
+		err = ErrDamaged
+	}
+	if file != nil {
+		if err == nil {
+			if syncErr := file.Sync(); syncErr != nil {
+				err = fmt.Errorf("%w: %w", ErrDestination, syncErr)
+			}
+		}
+		if closeErr := file.Close(); closeErr != nil {
+			err = errors.Join(err, fmt.Errorf("%w: %w", ErrDestination, closeErr))
+		}
+	}
+	if err != nil {
+		return FileEntry{}, err
 	}
 	return FileEntry{Path: header.Name, Size: written, SHA256: hex.EncodeToString(hash.Sum(nil))}, nil
 }
@@ -207,16 +217,23 @@ func CheckDatabase(ctx context.Context, path string) error {
 // Verify checks an archive the way a restore would, without restoring it:
 // every entry against the manifest, the database's integrity, and every file
 // the database refers to (missing, or damaged against its upload record).
-// Only the database is written, to a private folder in scratchDirectory that
-// is always removed. The returned manifest says whether the archive is
-// complete.
+// Only the database is written to a private folder in scratchDirectory.
+// Failure to remove that folder is reported even if all checks passed.
 func Verify(ctx context.Context, source io.Reader, identity age.Identity, scratchDirectory string) (Manifest, error) {
+	return newArchiveBudget().verify(ctx, source, identity, scratchDirectory)
+}
+
+func (budget archiveBudget) verify(ctx context.Context, source io.Reader, identity age.Identity, scratchDirectory string) (manifest Manifest, err error) {
 	scratch, err := os.MkdirTemp(scratchDirectory, "keeps-verify-")
 	if err != nil {
-		return Manifest{}, err
+		return Manifest{}, fmt.Errorf("%w: %w", ErrDestination, err)
 	}
-	defer os.RemoveAll(scratch)
-	manifest, err := read(ctx, source, identity, scratch, extractDatabaseOnly)
+	defer func() {
+		if removeErr := os.RemoveAll(scratch); removeErr != nil {
+			err = errors.Join(err, fmt.Errorf("%w: cleanup of %s failed: %w", ErrDestination, scratch, removeErr))
+		}
+	}()
+	manifest, err = budget.read(ctx, source, identity, scratch, extractDatabaseOnly)
 	if err != nil {
 		return Manifest{}, err
 	}

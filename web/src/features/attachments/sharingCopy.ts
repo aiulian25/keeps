@@ -140,28 +140,30 @@ export function paintRedacted(
   }
 }
 
-async function jpegBytes(canvas: HTMLCanvasElement) {
+async function jpegBytes(canvas: HTMLCanvasElement, signal: AbortSignal) {
   const blob = await new Promise<Blob | null>((resolve) =>
     canvas.toBlob(resolve, "image/jpeg", JPEG_QUALITY),
   );
+  signal.throwIfAborted();
   if (!blob) {
     throw new Error("The page could not be encoded.");
   }
   return new Uint8Array(await blob.arrayBuffer());
 }
 
-async function redactedJpeg(page: SharingPage) {
+async function redactedJpeg(page: SharingPage, signal: AbortSignal) {
   const output = blankCanvas(page.canvas.width, page.canvas.height);
-  paintRedacted(output, page.canvas, page.boxes);
-  const encoded = {
-    jpeg: await jpegBytes(output),
-    width: output.width,
-    height: output.height,
-  };
-  // Lets the browser free this page's pixels before the next one is drawn.
-  output.width = 0;
-  output.height = 0;
-  return encoded;
+  try {
+    paintRedacted(output, page.canvas, page.boxes);
+    return {
+      jpeg: await jpegBytes(output, signal),
+      width: output.width,
+      height: output.height,
+    };
+  } finally {
+    output.width = 0;
+    output.height = 0;
+  }
 }
 
 /** A minimal PDF with one full-page JPEG per page and no /Info metadata. */
@@ -250,13 +252,15 @@ export async function buildSharingCopy(
   let outputBytes = 0;
   for (const page of pages.filter((candidate) => candidate.include)) {
     signal.throwIfAborted();
-    const encoded = await redactedJpeg(page);
+    const encoded = await redactedJpeg(page, signal);
+    signal.throwIfAborted();
     outputBytes += encoded.jpeg.length;
     if (outputBytes > OUTPUT_BYTES_MAXIMUM) {
       throw new SharingCopyTooLarge();
     }
     rendered.push(encoded);
   }
+  signal.throwIfAborted();
   if (!asPdf) {
     return new Blob([rendered[0].jpeg as BlobPart], { type: "image/jpeg" });
   }

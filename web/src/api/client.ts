@@ -22,10 +22,6 @@ export function setCsrfToken(token: string) {
   csrfToken = token;
 }
 
-export function getCsrfToken() {
-  return csrfToken;
-}
-
 export class ApiError extends Error {
   status: number;
   code: string;
@@ -48,10 +44,20 @@ export class ApiError extends Error {
   }
 }
 
+// A 401 can also reject a password or passkey while the session is valid.
+export function isUnauthenticated(error: unknown) {
+  return (
+    error instanceof ApiError &&
+    error.status === STATUS_UNAUTHORIZED &&
+    error.code === "unauthenticated"
+  );
+}
+
 export interface RequestOptions {
+  onSessionRotation?: (csrfToken: string) => void;
   body?: unknown;
   idempotencyKey?: string;
-  revision?: number;
+  revision?: number | string;
   signal?: AbortSignal;
   /** Sign-in and setup endpoints handle 401 themselves. */
   quietUnauthorized?: boolean;
@@ -97,6 +103,10 @@ export async function request<T>(
     );
   }
 
+  const replacement = response.headers.get(CSRF_HEADER);
+  if (response.ok && replacement) {
+    options.onSessionRotation?.(replacement);
+  }
   if (response.status === STATUS_NO_CONTENT) {
     return undefined as T;
   }
@@ -111,7 +121,7 @@ export async function request<T>(
     payload.fields ?? {},
     payload.details,
   );
-  if (response.status === STATUS_UNAUTHORIZED && !options.quietUnauthorized) {
+  if (!options.quietUnauthorized && isUnauthenticated(error)) {
     window.dispatchEvent(new CustomEvent(SESSION_EXPIRED_EVENT));
   }
   throw error;
@@ -134,17 +144,22 @@ export function newIdempotencyKey() {
 export function attachmentUrl(
   attachmentId: number,
   variant: "original" | "preview" | "thumbnail" = "original",
+  token?: string,
 ) {
-  return `${API_PREFIX}/attachments/${attachmentId}?variant=${variant}`;
+  const query = new URLSearchParams({ variant });
+  if (token) query.set("token", token);
+  return `${API_PREFIX}/attachments/${attachmentId}?${query}`;
 }
 
 /**
  * Fetches a file the server has already prepared. A plain link streams it
  * straight to disk, so large backups never pass through JavaScript memory.
  */
-export function startDownload(url: string) {
+export async function startDownload(url: string) {
+  await request<undefined>("GET", url.slice(API_PREFIX.length) + "/status");
   const link = document.createElement("a");
   link.href = url;
+  link.download = "";
   link.style.display = "none";
   document.body.appendChild(link);
   link.click();
@@ -176,18 +191,17 @@ export function uploadWithProgress<T>(
         resolve(payload as T);
         return;
       }
-      if (xhr.status === STATUS_UNAUTHORIZED) {
+      const error = new ApiError(
+        xhr.status,
+        payload.code ?? "error",
+        payload.message ?? "The upload failed.",
+        payload.fields ?? {},
+        payload.details,
+      );
+      if (isUnauthenticated(error)) {
         window.dispatchEvent(new CustomEvent(SESSION_EXPIRED_EVENT));
       }
-      reject(
-        new ApiError(
-          xhr.status,
-          payload.code ?? "error",
-          payload.message ?? "The upload failed.",
-          payload.fields ?? {},
-          payload.details,
-        ),
-      );
+      reject(error);
     };
     xhr.onerror = () =>
       reject(

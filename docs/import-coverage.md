@@ -6,6 +6,14 @@ This is a small, dated sample, below the 50-URL evaluation the plan calls for. I
 
 Whatever a link gives, you can always add the item by hand or upload a receipt. Link import never provides the price you paid, the purchase date or your invoice. Those come from you.
 
+## Choosing an offer
+
+When a product has multiple offers, review shows each offer separately. Keeps starts with the first offer that has a readable price, or the first offer if none has a price. This order does not rank shops by price or stock. A missing seller, price or availability stays unknown even when a different offer supplies it.
+
+The product photos are shared across its offers. Switching offers updates the suggested seller and listing price while keeping edits to the product and your photo choices. The selected listing price is saved with the source. You can correct the seller yourself. Only you can enter the price paid.
+
+These choices were tested with local fixtures. The shop measurements below predate this change.
+
 ## Results by shop
 
 | Shop                        | URLs | Product details read | Name        | Listing price (GBP) | Photos         | Notes                                                                                                                                                            |

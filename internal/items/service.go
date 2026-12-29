@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/aiulian25/keeps/internal/audit"
+	"github.com/aiulian25/keeps/internal/blob"
 	"github.com/aiulian25/keeps/internal/config"
 	"github.com/aiulian25/keeps/internal/httpapi"
 	"github.com/aiulian25/keeps/internal/money"
@@ -18,16 +19,18 @@ import (
 )
 
 const (
-	sourceUser   = "user"
-	sourceImport = "import"
-	sortNewest   = "newest"
-	sortPurchase = "purchased"
-	sortName     = "name"
+	sourceUser    = "user"
+	sourceImport  = "import"
+	sourceRestore = "restore"
+	sortNewest    = "newest"
+	sortPurchase  = "purchased"
+	sortName      = "name"
 )
 
 var (
-	ErrNotFound = httpapi.ErrNotFound
-	ErrConflict = httpapi.NewError(409, "edit_conflict", "This item was changed somewhere else. Reload to see the latest version.")
+	errAttachmentUnavailable = httpapi.FieldError("attachmentIds", "attachment_not_found", "One of the files is no longer available. Remove it and upload it again.")
+	ErrNotFound              = httpapi.ErrNotFound
+	ErrConflict              = httpapi.NewError(409, "edit_conflict", "This item was changed somewhere else. Reload to see the latest version.")
 )
 
 type Service struct {
@@ -54,75 +57,114 @@ func (s *Service) Get(ctx context.Context, householdID int64, itemID int64) (Ite
 
 // Create saves a new item. Only the name is required. Repeating a request
 // with the same idempotency key returns the item created the first time.
-func (s *Service) Create(ctx context.Context, householdID int64, userID int64, idempotencyKey string, input Input, origin *ImportOrigin) (Item, error) {
-	if existing, found := s.previousResult(ctx, userID, idempotencyKey); found {
-		return s.Get(ctx, householdID, existing)
+func (s *Service) Create(ctx context.Context, householdID int64, userID int64, idempotencyKey string, input Input, draft *ImportSave) (Item, error) {
+	if len(idempotencyKey) > config.IdempotencyKeyMaximumBytes {
+		return Item{}, httpapi.NewError(400, "invalid_idempotency_key", fmt.Sprintf("The idempotency key can be at most %d bytes.", config.IdempotencyKeyMaximumBytes))
 	}
-	values, err := validate(input, s.householdCurrency(ctx, householdID))
-	if err != nil {
-		return Item{}, err
+	key := saveKey{householdID: householdID, userID: userID, operation: manualSave, key: idempotencyKey}
+	if draft != nil {
+		key.operation = "import:" + draft.ID
 	}
 
-	var itemID int64
-	err = s.store.Transaction(ctx, func(transaction *sql.Tx) error {
-		purchaseID, sharedChanged, err := writePurchase(ctx, transaction, householdID, 0, values)
+	// An immediate transaction serializes the lookup with creation and
+	// purge. Load the response here too, while the ID still belongs to us.
+	var item Item
+	err := s.store.Transaction(ctx, func(transaction *sql.Tx) error {
+		itemID, found, err := key.previousResult(ctx, transaction)
 		if err != nil {
 			return err
 		}
-		roomID, categoryID, err := resolveSingleGroups(ctx, transaction, householdID, values)
-		if err != nil {
-			return err
-		}
-		now := store.Now()
-		sourceURL := ""
-		if origin != nil {
-			sourceURL = origin.SourceURL
-		}
-		result, err := transaction.ExecContext(ctx, `INSERT INTO items (household_id, name, description, quantity, brand, model, serial_number, notes,
-				room_id, category_id, purchase_id, paid_unit_minor, paid_currency, source_url, condition, warranty_until, measurements_json, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			householdID, values.Name, values.Description, values.Quantity, values.Brand, values.Model, values.SerialNumber, values.Notes,
-			nullableID(roomID), nullableID(categoryID), nullableID(purchaseID), values.paidMinor, nullableText(values.paidCurrency), sourceURL,
-			values.Condition, nullableText(values.WarrantyUntil), encodeMeasurements(values.Measurements), now, now)
-		if err != nil {
-			return err
-		}
-		itemID, _ = result.LastInsertId()
-		if sharedChanged {
-			if err := touchSiblings(ctx, transaction, purchaseID, itemID); err != nil {
+		if !found {
+			var origin *ImportOrigin
+			if draft != nil {
+				origin, err = draft.Claim(transaction)
+				if err != nil {
+					return err
+				}
+			}
+			itemID, err = insertItem(ctx, transaction, householdID, input, origin)
+			if err != nil {
+				return err
+			}
+			if err := key.remember(ctx, transaction, itemID); err != nil {
 				return err
 			}
 		}
-		if err := writeGroups(ctx, transaction, householdID, itemID, values); err != nil {
+		item, err = loadItem(ctx, transaction, householdID, itemID)
+		if found && errors.Is(err, errItemNotFound) {
+			return errSaveGone
+		}
+		if err != nil || found {
 			return err
 		}
-		if err := linkAttachments(ctx, transaction, householdID, itemID, purchaseID, values.AttachmentIDs); err != nil {
-			return err
-		}
-		if err := recordProvenance(ctx, transaction, itemID, values, origin); err != nil {
-			return err
-		}
-		source := sourceUser
-		if origin != nil {
-			source = sourceImport
-		}
-		if err := recordRevision(ctx, transaction, itemID, source, map[string]any{"created": true}); err != nil {
-			return err
-		}
-		if err := rememberResult(ctx, transaction, userID, idempotencyKey, itemID); err != nil {
-			return err
-		}
-		return Reindex(ctx, transaction, itemID)
+		item.PossibleDuplicates, err = possibleDuplicates(ctx, transaction, householdID, item)
+		return err
 	})
 	if err != nil {
 		return Item{}, err
 	}
-	item, err := s.Get(ctx, householdID, itemID)
-	if err != nil {
-		return Item{}, err
+	return item, nil
+}
+
+func insertItem(ctx context.Context, transaction *sql.Tx, householdID int64, input Input, origin *ImportOrigin) (int64, error) {
+	var currency string
+	if err := transaction.QueryRowContext(ctx, `SELECT currency FROM households WHERE id = ?`, householdID).Scan(&currency); err != nil {
+		return 0, err
 	}
-	item.PossibleDuplicates, err = s.possibleDuplicates(ctx, householdID, item)
-	return item, err
+	values, err := validate(input, currency)
+	if err != nil {
+		return 0, err
+	}
+	purchaseID, sharedChanged, err := writePurchase(ctx, transaction, householdID, 0, 0, values)
+	if err != nil {
+		return 0, err
+	}
+	roomID, categoryID, err := resolveSingleGroups(ctx, transaction, householdID, values)
+	if err != nil {
+		return 0, err
+	}
+	now := store.Now()
+	sourceURL := ""
+	if origin != nil {
+		sourceURL = origin.SourceURL
+	}
+	var itemID int64
+	err = transaction.QueryRowContext(ctx, `INSERT INTO items (household_id, name, description, quantity, brand, model, serial_number, notes,
+			room_id, category_id, purchase_id, paid_unit_minor, paid_currency, source_url, condition, warranty_until, measurements_json, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+		householdID, values.Name, values.Description, values.Quantity, values.Brand, values.Model, values.SerialNumber, values.Notes,
+		nullableID(roomID), nullableID(categoryID), nullableID(purchaseID), values.paidMinor, nullableText(values.paidCurrency), sourceURL,
+		values.Condition, nullableText(values.WarrantyUntil), encodeMeasurements(values.Measurements), now, now).Scan(&itemID)
+	if err != nil {
+		return 0, err
+	}
+	if sharedChanged {
+		if err := touchSiblings(ctx, transaction, purchaseID, itemID); err != nil {
+			return 0, err
+		}
+		if values.Seller != "" {
+			if err := refreshSiblingSellers(ctx, transaction, purchaseID, itemID, values.Seller); err != nil {
+				return 0, err
+			}
+		}
+	}
+	if err := writeGroups(ctx, transaction, householdID, itemID, values); err != nil {
+		return 0, err
+	}
+	if err := linkAttachments(ctx, transaction, householdID, itemID, purchaseID, values.Input); err != nil {
+		return 0, err
+	}
+	if err := recordProvenance(ctx, transaction, itemID, values, origin); err != nil {
+		return 0, err
+	}
+	source := sourceUser
+	if origin != nil {
+		source = sourceImport
+	}
+	if err := recordRevision(ctx, transaction, itemID, source, map[string]any{"created": true}); err != nil {
+		return 0, err
+	}
+	return itemID, Reindex(ctx, transaction, itemID)
 }
 
 func nullableText(value string) sql.NullString {
@@ -156,10 +198,13 @@ func (s *Service) Update(ctx context.Context, householdID int64, itemID int64, e
 		if before.Revision != expectedRevision {
 			return ErrConflict
 		}
+		if before.DeletedAt != "" {
+			return ErrNotFound
+		}
 		if err := unitsBelowQuantity(values.Quantity, len(before.Units)); err != nil {
 			return err
 		}
-		purchaseID, sharedChanged, err := writePurchase(ctx, transaction, householdID, before.PurchaseID, values)
+		purchaseID, sharedChanged, err := writePurchase(ctx, transaction, householdID, itemID, before.PurchaseID, values)
 		if err != nil {
 			return err
 		}
@@ -186,7 +231,7 @@ func (s *Service) Update(ctx context.Context, householdID int64, itemID int64, e
 		if err := writeGroups(ctx, transaction, householdID, itemID, values); err != nil {
 			return err
 		}
-		if err := linkAttachments(ctx, transaction, householdID, itemID, purchaseID, values.AttachmentIDs); err != nil {
+		if err := linkAttachments(ctx, transaction, householdID, itemID, purchaseID, values.Input); err != nil {
 			return err
 		}
 		after, err := loadItem(ctx, transaction, householdID, itemID)
@@ -195,6 +240,14 @@ func (s *Service) Update(ctx context.Context, householdID int64, itemID int64, e
 		}
 		changes := differences(before, after)
 		for field := range changes {
+			// A blank seller on a move inherits the other purchase's value.
+			// Drop the old attribution without claiming the user supplied it.
+			if field == "seller" && before.PurchaseID != after.PurchaseID && values.Seller == "" {
+				if _, err := transaction.ExecContext(ctx, "DELETE FROM field_provenance WHERE item_id = ? AND field = 'seller'", itemID); err != nil {
+					return err
+				}
+				continue
+			}
 			if err := setProvenance(ctx, transaction, itemID, field, sourceUser, 0); err != nil {
 				return err
 			}
@@ -292,14 +345,29 @@ func recordProvenance(ctx context.Context, transaction *sql.Tx, itemID int64, va
 	if err != nil {
 		return err
 	}
-	snapshotID, _ := result.LastInsertId()
-	saved := map[string]string{"name": values.Name, "description": values.Description, "brand": values.Brand, "model": values.Model}
-	for field, imported := range origin.ImportedValues {
-		source := sourceUser
-		if saved[field] == imported && imported != "" {
-			source = sourceImport
+	snapshotID, err := result.LastInsertId()
+	if err != nil {
+		return err
+	}
+	saved := map[string]string{
+		"name": values.Name, "description": values.Description,
+		"brand": values.Brand, "model": values.Model, "seller": values.Seller,
+	}
+	for field, value := range saved {
+		imported, reviewed := origin.ImportedValues[field]
+		if !reviewed || (value == "" && imported == "") {
+			continue
 		}
-		if err := setProvenance(ctx, transaction, itemID, field, source, snapshotID); err != nil {
+		// A blank seller on a join inherits the purchase's seller. Otherwise
+		// clearing a suggestion is a user change, just as on a later edit.
+		if field == "seller" && values.PurchaseID != 0 && value == "" {
+			continue
+		}
+		source, snapshot := sourceUser, int64(0)
+		if value != "" && value == clean(imported) {
+			source, snapshot = sourceImport, snapshotID
+		}
+		if err := setProvenance(ctx, transaction, itemID, field, source, snapshot); err != nil {
 			return err
 		}
 	}
@@ -308,22 +376,38 @@ func recordProvenance(ctx context.Context, transaction *sql.Tx, itemID int64, va
 
 // linkAttachments attaches uploaded files: invoices to the purchase (so all
 // items sharing it see them), photos and documents to the item.
-func linkAttachments(ctx context.Context, transaction *sql.Tx, householdID int64, itemID int64, purchaseID int64, attachmentIDs []int64) error {
-	for _, attachmentID := range attachmentIDs {
-		var kind string
-		err := transaction.QueryRowContext(ctx, `SELECT kind FROM attachments WHERE id = ? AND household_id = ?`, attachmentID, householdID).Scan(&kind)
+func linkAttachments(ctx context.Context, transaction *sql.Tx, householdID int64, itemID int64, purchaseID int64, input Input) error {
+	// A file may expire between checking a draft and saving it. Check the
+	// original upload again under the same write lock as the link.
+	tokens := input.AttachmentTokens
+	if tokens != nil && len(tokens) != len(input.AttachmentIDs) {
+		return errAttachmentUnavailable
+	}
+	if len(input.AttachmentIDs) == 0 {
+		return nil
+	}
+	before, err := CountFiles(ctx, transaction, itemID, purchaseID)
+	if err != nil {
+		return err
+	}
+	for index, attachmentID := range input.AttachmentIDs {
+		var kind, key string
+		err := transaction.QueryRowContext(ctx, `SELECT kind, storage_key FROM attachments WHERE id = ? AND household_id = ?`, attachmentID, householdID).Scan(&kind, &key)
 		if errors.Is(err, sql.ErrNoRows) {
-			return httpapi.FieldError("attachmentIds", "attachment_not_found", "One of the files is no longer available. Upload it again.")
+			return errAttachmentUnavailable
 		}
 		if err != nil {
 			return err
+		}
+		if tokens != nil && tokens[index] != blob.AttachmentToken(key) {
+			return errAttachmentUnavailable
 		}
 		purchaseID, err = LinkAttachment(ctx, transaction, householdID, itemID, purchaseID, attachmentID, kind)
 		if err != nil {
 			return err
 		}
 	}
-	return nil
+	return before.RecordChanges(ctx, transaction, itemID, purchaseID, true)
 }
 
 // LinkAttachment links one attachment; used by item saves and by the
@@ -358,27 +442,10 @@ func LinkAttachment(ctx context.Context, transaction *sql.Tx, householdID int64,
 	return purchaseID, err
 }
 
-func (s *Service) previousResult(ctx context.Context, userID int64, key string) (int64, bool) {
-	if key == "" {
-		return 0, false
-	}
-	var itemID int64
-	err := s.store.Database.QueryRowContext(ctx, `SELECT resource_id FROM idempotency_keys WHERE user_id = ? AND idempotency_key = ?`, userID, key).Scan(&itemID)
-	return itemID, err == nil
-}
-
-func rememberResult(ctx context.Context, transaction *sql.Tx, userID int64, key string, itemID int64) error {
-	if key == "" {
-		return nil
-	}
-	_, err := transaction.ExecContext(ctx, `INSERT INTO idempotency_keys (user_id, idempotency_key, resource_id, created_at) VALUES (?, ?, ?, ?)`, userID, key, itemID, store.Now())
-	return err
-}
-
 // possibleDuplicates finds earlier items with the same source link, or the
 // same name and seller. It only warns; repeat purchases are legitimate.
-func (s *Service) possibleDuplicates(ctx context.Context, householdID int64, item Item) ([]Reference, error) {
-	return loadReferences(ctx, s.store.Database, `SELECT i.id, i.name FROM items i LEFT JOIN purchases p ON p.id = i.purchase_id
+func possibleDuplicates(ctx context.Context, database querier, householdID int64, item Item) ([]Reference, error) {
+	return loadReferences(ctx, database, `SELECT i.id, i.name FROM items i LEFT JOIN purchases p ON p.id = i.purchase_id
 		WHERE i.household_id = ? AND i.id != ? AND i.deleted_at IS NULL
 		AND ((i.source_url != '' AND i.source_url = ?) OR (lower(i.name) = lower(?) AND coalesce(p.seller, '') = ?))
 		ORDER BY i.created_at DESC LIMIT 3`, householdID, item.ID, item.SourceURL, item.Name, item.Seller)
@@ -499,11 +566,6 @@ func (s *Service) List(ctx context.Context, householdID int64, query ListQuery) 
 	return page, rows.Err()
 }
 
-func (s *Service) Recent(ctx context.Context, householdID int64) ([]Summary, error) {
-	page, err := s.List(ctx, householdID, ListQuery{Sort: sortNewest, Limit: config.RecentlyAddedCount})
-	return page.Items, err
-}
-
 // Trash moves an item to Recently deleted; Restore brings it back.
 func (s *Service) Trash(ctx context.Context, householdID int64, itemID int64) error {
 	return s.setDeleted(ctx, householdID, itemID, true)
@@ -524,6 +586,11 @@ func (s *Service) setDeleted(ctx context.Context, householdID int64, itemID int6
 		if changed, _ := result.RowsAffected(); changed != 1 {
 			return ErrNotFound
 		}
+		if !deleted {
+			if err := recordRevision(ctx, transaction, itemID, sourceRestore, map[string]any{"restored": true}); err != nil {
+				return err
+			}
+		}
 		return Reindex(ctx, transaction, itemID)
 	})
 }
@@ -540,6 +607,15 @@ func (s *Service) Purge(ctx context.Context, householdID int64, userID int64, it
 		if err != nil {
 			return err
 		}
+		// Capture links before the cascades. Only files released by this purge
+		// may skip the grace period for new, still-unlinked uploads.
+		var released string
+		if err := transaction.QueryRowContext(ctx, `SELECT json_group_array(attachment_id) FROM (
+          SELECT attachment_id FROM item_attachments WHERE item_id = ?
+          UNION SELECT attachment_id FROM purchase_attachments WHERE purchase_id = ?
+        )`, itemID, purchaseID).Scan(&released); err != nil {
+			return err
+		}
 		if _, err := transaction.ExecContext(ctx, `DELETE FROM items WHERE id = ?`, itemID); err != nil {
 			return err
 		}
@@ -551,7 +627,7 @@ func (s *Service) Purge(ctx context.Context, householdID int64, userID int64, it
 				return err
 			}
 		}
-		if err := deleteUnlinkedAttachments(ctx, transaction, householdID); err != nil {
+		if err := deleteUnlinkedAttachments(ctx, transaction, householdID, released); err != nil {
 			return err
 		}
 		return audit.Record(ctx, transaction, householdID, userID, audit.ItemPurged, "")
@@ -561,13 +637,13 @@ func (s *Service) Purge(ctx context.Context, householdID int64, userID int64, it
 // deleteUnlinkedAttachments removes attachment rows no longer linked to
 // anything. Their files become unreferenced and are reclaimed after the grace
 // period, so a running backup never loses them mid-archive.
-func deleteUnlinkedAttachments(ctx context.Context, transaction *sql.Tx, householdID int64) error {
+func deleteUnlinkedAttachments(ctx context.Context, transaction *sql.Tx, householdID int64, released string) error {
 	_, err := transaction.ExecContext(ctx, `DELETE FROM attachments WHERE household_id = ?
 		AND id NOT IN (SELECT attachment_id FROM item_attachments)
 		AND id NOT IN (SELECT attachment_id FROM purchase_attachments)
 		AND id NOT IN (SELECT attachment_id FROM import_images)
 		AND id NOT IN (SELECT photo_id FROM rooms WHERE photo_id IS NOT NULL)
-		AND created_at < ?`, householdID, store.FormatTime(time.Now().Add(-config.OrphanBlobGracePeriod)))
+		AND (created_at < ? OR id IN (SELECT value FROM json_each(?)))`, householdID, store.FormatTime(time.Now().Add(-config.OrphanBlobGracePeriod)), released)
 	return err
 }
 

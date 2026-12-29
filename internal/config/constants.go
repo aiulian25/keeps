@@ -22,13 +22,14 @@ const (
 )
 
 const (
-	DatabaseFileName     = "keeps.db"
-	BlobDirectoryName    = "blobs"
-	KeyDirectoryName     = "keys"
-	TempDirectoryName    = "tmp"
-	BackupDirectoryName  = "backups"
-	StagingDirectoryName = "restore-staging"
-	InstanceKeyFileName  = "instance.key"
-	DirectoryMode        = 0o700
-	FileMode             = 0o600
+	DatabaseFileName       = "keeps.db"
+	BlobDirectoryName      = "blobs"
+	KeyDirectoryName       = "keys"
+	TempDirectoryName      = "tmp"
+	PreparedDownloadPrefix = "download-"
+	BackupDirectoryName    = "backups"
+	StagingDirectoryName   = "restore-staging"
+	InstanceKeyFileName    = "instance.key"
+	DirectoryMode          = 0o700
+	FileMode               = 0o600
 )

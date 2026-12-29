@@ -10,6 +10,7 @@ import { COMMON } from "../../constants/copy";
 import { ROUTES } from "../../constants/routes";
 import { useSession } from "../../session/SessionContext";
 import { MANUAL_COPY } from "../add/copy";
+import type { ManualItemState } from "../add/manualState";
 import { useItemSave } from "../add/useItemSave";
 import { UPLOAD_COPY } from "../attachments/copy";
 import { DropZone } from "../attachments/DropZone";
@@ -20,7 +21,7 @@ import { emptyItemInput } from "../items/itemInput";
 import { candidatesOf, fieldsFromCandidate } from "./candidateInput";
 import { IMPORT_COPY, REVIEW_PRICE_PLACEHOLDER } from "./copy";
 import { formatFetchedDate, formatMoney } from "./format";
-import { withMainPhotoFirst } from "../attachments/mainPhoto";
+import { attachmentFields } from "../attachments/mainPhoto";
 import { PhotoPicker } from "./PhotoPicker";
 import styles from "./Import.module.css";
 
@@ -28,7 +29,7 @@ interface ReviewImportProps {
   draft: ImportDraft;
   /** The room Add item was opened from, or "". */
   room: string;
-  onAddManually: (fields: Partial<ItemInput>) => void;
+  onAddManually: (handoff: ManualItemState) => void;
 }
 
 /** Panel 05 with DEV-08: nothing is saved until the user presses Save. */
@@ -52,25 +53,46 @@ export function ReviewImport({
   );
   const [idempotencyKey] = useState(newIdempotencyKey);
   const uploads = useUploads();
-  const { saving, formError, fieldErrors, setFieldErrors, save } =
-    useItemSave();
-  const attachmentIds = withMainPhotoFirst(
-    [...keptPhotoIds, ...uploads.attachmentIds],
-    mainPhotoId,
+  const { saving, formError, fieldErrors, setFieldErrors, save } = useItemSave(
+    (error) => {
+      if (error.code === "attachment_not_found") uploads.checkCompleted();
+      return false;
+    },
   );
+  const photos = [...new Set(candidate.imageIds)].flatMap((id) => {
+    const photo = draft.images?.find((image) => image.id === id);
+    return photo?.token ? [photo] : [];
+  });
+  const files = [
+    ...photos.filter((photo) => keptPhotoIds.includes(photo.id)),
+    ...uploads.completed,
+  ];
+  const mainPhotoToken = photos.find(
+    (photo) => photo.id === mainPhotoId,
+  )?.token;
 
   const chooseCandidate = (index: number) => {
     setCandidateIndex(index);
+    const next = candidates[index];
+    if (
+      candidate.productNumber !== undefined &&
+      candidate.productNumber === next.productNumber
+    ) {
+      // Changing seller for the same product keeps edits and photo choices.
+      setInput((current) => ({ ...current, seller: next.seller }));
+      return;
+    }
     setInput((current) => ({
       ...current,
-      ...fieldsFromCandidate(candidates[index]),
+      ...fieldsFromCandidate(next),
     }));
-    setKeptPhotoIds(candidates[index].imageIds);
-    setMainPhotoId(candidates[index].imageIds[0] ?? null);
+    setKeptPhotoIds(next.imageIds);
+    setMainPhotoId(next.imageIds[0] ?? null);
   };
 
   const submit = (event: FormEvent) => {
     event.preventDefault();
+    if (!uploads.ready || saving) return;
     if (input.name.trim() === "") {
       setFieldErrors({ name: MANUAL_COPY.nameRequired });
       return;
@@ -79,7 +101,7 @@ export function ReviewImport({
       importsApi.save(
         draft.id,
         candidateIndex,
-        { ...input, attachmentIds },
+        { ...input, ...attachmentFields(files, mainPhotoToken) },
         idempotencyKey,
       ),
     );
@@ -105,13 +127,16 @@ export function ReviewImport({
         <div className={styles.media}>
           <PhotoPicker
             key={candidateIndex}
-            photoIds={candidate.imageIds}
+            photos={photos}
             keptIds={keptPhotoIds}
             mainId={mainPhotoId}
             onMainChange={setMainPhotoId}
             onKeptChange={setKeptPhotoIds}
             itemName={input.name}
           />
+          {candidate.imageIds.some(
+            (id) => !photos.some((photo) => photo.id === id),
+          ) && <p className="muted small">{MANUAL_COPY.unverifiedFiles}</p>}
           <DropZone
             kind="photo"
             variant="tile"
@@ -145,11 +170,17 @@ export function ReviewImport({
           detailsOpen={room !== ""}
         />
       </div>
+      {!uploads.busy && !uploads.ready && (
+        <FormError message={UPLOAD_COPY.resolveFailures} />
+      )}
       <div className={styles.actions}>
         <button
           type="button"
           className={styles.textButton}
-          onClick={() => onAddManually({ ...input, attachmentIds })}
+          disabled={!uploads.ready || saving}
+          onClick={() =>
+            onAddManually({ fields: input, uploads: files, mainPhotoToken })
+          }
         >
           {IMPORT_COPY.addManuallyInstead}
         </button>
@@ -158,7 +189,7 @@ export function ReviewImport({
           variant="primary"
           busy={saving}
           busyLabel={COMMON.saving}
-          disabled={uploads.busy}
+          disabled={!uploads.ready}
         >
           {saveLabel}
         </Button>
@@ -221,7 +252,15 @@ function VariantPicker({ candidates, selected, onSelect }: VariantPickerProps) {
             checked={index === selected}
             onChange={() => onSelect(index)}
           />
-          <span className={styles.variantName}>{candidate.name}</span>
+          <span className={styles.variantName}>
+            {candidate.name}
+            <span className="muted">
+              {" "}
+              · {candidate.seller || IMPORT_COPY.unknownSeller}
+              {candidate.availability &&
+                ` · ${candidate.availability.replace(/([a-z])([A-Z])/g, "$1 $2")}`}
+            </span>
+          </span>
           {candidate.listingPrice && (
             <span className="muted">{formatMoney(candidate.listingPrice)}</span>
           )}

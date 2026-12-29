@@ -47,6 +47,19 @@ func (s *Service) Routes(mux *http.ServeMux, protect func(http.Handler) http.Han
 	})
 
 	handle("GET /api/v1/attachments/{id}", s.handleDownload)
+	handle("GET /api/v1/attachments/{id}/metadata", func(writer http.ResponseWriter, request *http.Request) error {
+		writer.Header().Set("Cache-Control", "no-store")
+		identifier, err := httpapi.PathID(request)
+		if err != nil {
+			return err
+		}
+		stored, err := s.load(request.Context(), auth.PrincipalFromRequest(request).HouseholdID, identifier)
+		if err != nil {
+			return err
+		}
+		httpapi.WriteJSON(writer, http.StatusOK, stored.Attachment)
+		return nil
+	})
 	s.bookmarkRoutes(handle)
 
 	handle("PATCH /api/v1/attachments/{id}", func(writer http.ResponseWriter, request *http.Request) error {
@@ -61,10 +74,10 @@ func (s *Service) Routes(mux *http.ServeMux, protect func(http.Handler) http.Han
 			return err
 		}
 		householdID := auth.PrincipalFromRequest(request).HouseholdID
-		if _, err := s.load(request.Context(), householdID, identifier); err != nil {
+		err = s.editAttachment(request.Context(), householdID, identifier, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(request.Context(), `UPDATE attachments SET filename = ? WHERE id = ? AND household_id = ?`, CleanFilename(body.Filename), identifier, householdID)
 			return err
-		}
-		_, err = s.store.Database.ExecContext(request.Context(), `UPDATE attachments SET filename = ? WHERE id = ? AND household_id = ?`, CleanFilename(body.Filename), identifier, householdID)
+		})
 		if err != nil {
 			return err
 		}
@@ -88,6 +101,10 @@ func (s *Service) handleDownload(writer http.ResponseWriter, request *http.Reque
 	stored, err := s.load(request.Context(), auth.PrincipalFromRequest(request).HouseholdID, identifier)
 	if err != nil {
 		return err
+	}
+	// A draft preview must not show a replacement under a reused numeric ID.
+	if token := request.URL.Query().Get("token"); token != "" && token != stored.Token {
+		return httpapi.ErrNotFound
 	}
 	variant := request.URL.Query().Get("variant")
 	key, mediaType, inline := stored.storageKey, stored.MediaType, false
@@ -164,6 +181,10 @@ func (s *Service) handleLink(writer http.ResponseWriter, request *http.Request) 
 		if err != nil {
 			return err
 		}
+		before, err := items.CountFiles(request.Context(), transaction, itemID, purchaseID)
+		if err != nil {
+			return err
+		}
 		for _, attachmentID := range body.AttachmentIDs {
 			var kind string
 			if err := transaction.QueryRowContext(request.Context(), `SELECT kind FROM attachments WHERE id = ? AND household_id = ?`, attachmentID, householdID).Scan(&kind); err != nil {
@@ -174,8 +195,7 @@ func (s *Service) handleLink(writer http.ResponseWriter, request *http.Request) 
 				return err
 			}
 		}
-		_, err = transaction.ExecContext(request.Context(), `UPDATE items SET revision = revision + 1, updated_at = ? WHERE id = ?`, store.Now(), itemID)
-		return err
+		return before.RecordChanges(request.Context(), transaction, itemID, purchaseID, false)
 	})
 	if err != nil {
 		return err
@@ -204,6 +224,10 @@ func (s *Service) handleUnlink(writer http.ResponseWriter, request *http.Request
 		if err != nil {
 			return err
 		}
+		before, err := items.CountFiles(request.Context(), transaction, itemID, purchaseID)
+		if err != nil {
+			return err
+		}
 		if _, err := transaction.ExecContext(request.Context(), `DELETE FROM item_attachments WHERE item_id = ? AND attachment_id = ?`, itemID, attachmentID); err != nil {
 			return err
 		}
@@ -216,8 +240,7 @@ func (s *Service) handleUnlink(writer http.ResponseWriter, request *http.Request
 		if err != nil {
 			return err
 		}
-		_, err = transaction.ExecContext(request.Context(), `UPDATE items SET revision = revision + 1, updated_at = ? WHERE id = ?`, store.Now(), itemID)
-		return err
+		return before.RecordChanges(request.Context(), transaction, itemID, purchaseID, false)
 	})
 	if err != nil {
 		return err
@@ -238,7 +261,7 @@ func (s *Service) handlePrimaryPhoto(writer http.ResponseWriter, request *http.R
 		return err
 	}
 	result, err := s.store.Database.ExecContext(request.Context(), `UPDATE items SET primary_photo_id = ?, revision = revision + 1, updated_at = ?
-		WHERE id = ? AND EXISTS (SELECT 1 FROM item_attachments x JOIN attachments a ON a.id = x.attachment_id WHERE x.item_id = ? AND x.attachment_id = ? AND a.kind = 'photo')`,
+		WHERE id = ? AND deleted_at IS NULL AND EXISTS (SELECT 1 FROM item_attachments x JOIN attachments a ON a.id = x.attachment_id WHERE x.item_id = ? AND x.attachment_id = ? AND a.kind = 'photo')`,
 		body.AttachmentID, store.Now(), itemID, itemID, body.AttachmentID)
 	if err != nil {
 		return err
@@ -365,4 +388,29 @@ func parseDocumentsCursor(cursor string) ([]any, error) {
 		return nil, errInvalidCursor
 	}
 	return []any{parts[0], attachmentID, itemID}, nil
+}
+
+// editAttachment protects files retained only by deleted items. Shared files
+// remain editable through live items, as do uploads awaiting their first link.
+func (s *Service) editAttachment(ctx context.Context, householdID, id int64, edit func(*sql.Tx) error) error {
+	return s.store.Transaction(ctx, func(tx *sql.Tx) error {
+		var writable bool
+		err := tx.QueryRowContext(ctx, `WITH parents AS (
+ SELECT i.deleted_at FROM item_attachments x JOIN items i ON i.id=x.item_id WHERE x.attachment_id=?
+ UNION ALL
+ SELECT i.deleted_at FROM purchase_attachments x JOIN items i ON i.purchase_id=x.purchase_id WHERE x.attachment_id=?
+ )
+ SELECT NOT EXISTS(SELECT 1 FROM parents) OR EXISTS(SELECT 1 FROM parents WHERE deleted_at IS NULL)
+ FROM attachments WHERE id=? AND household_id=?`, id, id, id, householdID).Scan(&writable)
+		if errors.Is(err, sql.ErrNoRows) {
+			return httpapi.ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if !writable {
+			return httpapi.ErrNotFound
+		}
+		return edit(tx)
+	})
 }

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/aiulian25/keeps/internal/audit"
+	"github.com/aiulian25/keeps/internal/store"
 )
 
 var (
@@ -61,8 +62,7 @@ func (s *Service) SignInWithPassword(ctx context.Context, username string, passw
 	user, err := s.findUserByUsername(ctx, username)
 	if errors.Is(err, sql.ErrNoRows) {
 		s.verifyAgainstDummy(ctx, password)
-		s.recordFailure(ctx, subjects...)
-		return SignInResult{}, ErrInvalidCredentials
+		return SignInResult{}, s.failedAttempt(ctx, ErrInvalidCredentials, subjects...)
 	}
 	if err != nil {
 		return SignInResult{}, err
@@ -73,18 +73,17 @@ func (s *Service) SignInWithPassword(ctx context.Context, username string, passw
 	}
 	var result SignInResult
 	if valid {
-		result, err = s.issuePasswordSession(ctx, user, userAgent)
+		result, err = s.issuePasswordSession(ctx, user, userAgent, userSubject(username))
 	}
 	rejected := !valid || errors.Is(err, ErrInvalidCredentials)
 	if rejected {
-		s.recordFailure(ctx, subjects...)
+		err = s.failedAttempt(ctx, ErrInvalidCredentials, subjects...)
 		audit.Record(ctx, s.store.Database, user.HouseholdID, user.ID, audit.SignInFailed, "")
-		return SignInResult{}, ErrInvalidCredentials
+		return SignInResult{}, err
 	}
 	if err != nil {
 		return SignInResult{}, err
 	}
-	s.clearFailures(ctx, userSubject(username))
 	return result, nil
 }
 
@@ -92,7 +91,7 @@ func (s *Service) SignInWithPassword(ctx context.Context, username string, passw
 // creates the session. A password changed, or a second factor enabled, while
 // the password was being checked decides the outcome, so the change's own
 // sign-out of existing sessions can't be outrun.
-func (s *Service) issuePasswordSession(ctx context.Context, verified userCredentials, userAgent string) (SignInResult, error) {
+func (s *Service) issuePasswordSession(ctx context.Context, verified userCredentials, userAgent, subject string) (SignInResult, error) {
 	var result SignInResult
 	err := s.store.Transaction(ctx, func(transaction *sql.Tx) error {
 		current, err := findUserByID(ctx, transaction, verified.ID)
@@ -104,6 +103,9 @@ func (s *Service) issuePasswordSession(ctx context.Context, verified userCredent
 		}
 		if current.PasswordHash != verified.PasswordHash {
 			return ErrInvalidCredentials
+		}
+		if err := clearFailures(ctx, transaction, subject); err != nil {
+			return err
 		}
 		token, expires, err := s.createSession(ctx, transaction, current.ID, current.TOTPEnabled, userAgent)
 		if err != nil {
@@ -131,6 +133,9 @@ func (s *Service) CompleteSecondFactor(ctx context.Context, pending sessionRecor
 
 	var result SignInResult
 	err := s.store.Transaction(ctx, func(transaction *sql.Tx) error {
+		if err := consumePendingSession(ctx, transaction, pending); err != nil {
+			return err
+		}
 		accepted, method, err := s.verifySecondFactor(ctx, transaction, pending.UserID, code, recoveryCode)
 		if err != nil {
 			return err
@@ -138,24 +143,28 @@ func (s *Service) CompleteSecondFactor(ctx context.Context, pending sessionRecor
 		if !accepted {
 			return ErrInvalidCode
 		}
-		if _, err := transaction.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, pending.ID); err != nil {
+		if err := clearFailures(ctx, transaction, subject); err != nil {
 			return err
 		}
 		token, expires, err := s.createSession(ctx, transaction, pending.UserID, false, userAgent)
 		if err != nil {
 			return err
 		}
+		if method == "recovery_code" {
+			if err := recordDisableProof(ctx, transaction, pending.UserID, tokenVerifier(token), true); err != nil {
+				return err
+			}
+		}
 		result = SignInResult{Token: token, Expires: expires}
 		return audit.Record(ctx, transaction, pending.HouseholdID, pending.UserID, audit.SignedIn, "password+"+method)
 	})
-	if errors.Is(err, ErrInvalidCode) {
-		s.recordFailure(ctx, subject)
+	if err != nil {
+		if errors.Is(err, ErrInvalidCode) {
+			err = s.failedAttempt(ctx, err, subject)
+		}
 		return SignInResult{}, err
 	}
-	if err == nil {
-		s.clearFailures(ctx, subject)
-	}
-	return result, err
+	return result, nil
 }
 
 // verifySecondFactor checks a TOTP code, or else a one-use recovery code.
@@ -171,53 +180,112 @@ func (s *Service) verifySecondFactor(ctx context.Context, transaction *sql.Tx, u
 // Reauthenticate confirms the signed-in user's identity before sensitive
 // actions: current password, plus TOTP (or a recovery code) when enrolled.
 func (s *Service) Reauthenticate(ctx context.Context, principal Principal, password string, code string, recoveryCode string) error {
-	subjects := []string{userSubject(principal.Username)}
-	if err := s.checkRateLimit(ctx, subjects...); err != nil {
-		return err
-	}
-	if err := s.confirmIdentity(ctx, principal.UserID, password, code, recoveryCode); err != nil {
-		if errors.Is(err, ErrInvalidCredentials) || errors.Is(err, ErrInvalidCode) {
-			s.recordFailure(ctx, subjects...)
-		}
-		return err
-	}
-	return s.markReauthenticated(ctx, principal.SessionID)
+	return s.reauthenticate(ctx, principal, password, code, recoveryCode, false)
 }
 
-func (s *Service) confirmIdentity(ctx context.Context, userID int64, password string, code string, recoveryCode string) error {
-	user, err := findUserByID(ctx, s.store.Database, userID)
+func (s *Service) reauthenticate(ctx context.Context, principal Principal, password, code, recoveryCode string, forDisable bool) error {
+	verified, err := s.verifyCurrentPassword(ctx, principal, password)
 	if err != nil {
 		return err
 	}
-	valid, err := s.VerifyPassword(ctx, password, user.PasswordHash)
-	if err != nil {
-		return err
-	}
-	if !valid {
-		return ErrInvalidCredentials
-	}
-	if !user.TOTPEnabled {
-		return nil
-	}
-	return s.store.Transaction(ctx, func(transaction *sql.Tx) error {
-		accepted, _, err := s.verifySecondFactor(ctx, transaction, userID, code, recoveryCode)
+	return s.renewConfirmation(ctx, principal, verified, code, recoveryCode, forDisable)
+}
+
+func (s *Service) renewConfirmation(ctx context.Context, principal Principal, verified userCredentials, code, recoveryCode string, forDisable bool) error {
+	return s.commitIdentity(ctx, principal, verified, code, recoveryCode, func(tx *sql.Tx) error {
+		result, err := tx.ExecContext(ctx, `UPDATE sessions SET reauthenticated_at = ?
+			WHERE id = ? AND user_id = ? AND token_hash = ? AND awaiting_second_factor = 0`,
+			store.Now(), principal.SessionID, principal.UserID, principal.tokenHash)
 		if err != nil {
 			return err
 		}
-		if !accepted {
-			return ErrInvalidCode
+		count, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if count != 1 {
+			return errNoSession
+		}
+		if verified.TOTPEnabled && (forDisable || strings.TrimSpace(recoveryCode) != "") {
+			return recordDisableProof(ctx, tx, principal.UserID, principal.tokenHash, !forDisable)
 		}
 		return nil
 	})
 }
 
-func (s *Service) SignOut(ctx context.Context, principal Principal) error {
-	_, err := s.store.Database.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, principal.SessionID)
-	audit.Record(ctx, s.store.Database, principal.HouseholdID, principal.UserID, audit.SignedOut, "")
+// Keep expensive password verification outside the SQLite writer lock.
+func (s *Service) verifyCurrentPassword(ctx context.Context, principal Principal, password string) (userCredentials, error) {
+	subject := userSubject(principal.Username)
+	if err := s.checkRateLimit(ctx, subject); err != nil {
+		return userCredentials{}, err
+	}
+	user, err := findUserByID(ctx, s.store.Database, principal.UserID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return userCredentials{}, errNoSession
+	}
+	if err != nil {
+		return userCredentials{}, err
+	}
+	valid, err := s.VerifyPassword(ctx, password, user.PasswordHash)
+	if err != nil {
+		return userCredentials{}, err
+	}
+	if !valid {
+		return userCredentials{}, s.failedAttempt(ctx, ErrInvalidCredentials, subject)
+	}
+	return user, nil
+}
+
+// Bind the password snapshot to the live session and check the current
+// factor in the same transaction as the action that consumes the proof.
+func (s *Service) commitIdentity(ctx context.Context, principal Principal, verified userCredentials, code, recoveryCode string, apply func(*sql.Tx) error) error {
+	err := s.store.Transaction(ctx, func(tx *sql.Tx) error {
+		if err := requireFullSession(ctx, tx, principal); err != nil {
+			return err
+		}
+		current, err := findUserByID(ctx, tx, principal.UserID)
+		if err != nil {
+			return err
+		}
+		if current.ID != verified.ID || current.PasswordHash != verified.PasswordHash {
+			return ErrInvalidCredentials
+		}
+		if current.TOTPEnabled != verified.TOTPEnabled {
+			return ErrInvalidCode
+		}
+		if current.TOTPEnabled {
+			accepted, _, err := s.verifySecondFactor(ctx, tx, current.ID, code, recoveryCode)
+			if err != nil {
+				return err
+			}
+			if !accepted {
+				return ErrInvalidCode
+			}
+		}
+		return apply(tx)
+	})
+	if errors.Is(err, ErrInvalidCode) {
+		err = s.failedAttempt(ctx, err, userSubject(principal.Username))
+	}
 	return err
 }
 
+func (s *Service) SignOut(ctx context.Context, principal Principal) error {
+	return s.store.Transaction(ctx, func(tx *sql.Tx) error {
+		var deleted int64
+		err := tx.QueryRowContext(ctx, `DELETE FROM sessions WHERE id = ? AND token_hash = ? RETURNING id`, principal.SessionID, principal.tokenHash).Scan(&deleted)
+		if errors.Is(err, sql.ErrNoRows) {
+			return errNoSession
+		}
+		if err != nil {
+			return err
+		}
+		return audit.Record(ctx, tx, principal.HouseholdID, principal.UserID, audit.SignedOut, "")
+	})
+}
+
 type SessionSummary struct {
+	Generation string `json:"generation"`
 	ID         int64  `json:"id"`
 	UserAgent  string `json:"userAgent"`
 	CreatedAt  string `json:"createdAt"`
@@ -226,7 +294,11 @@ type SessionSummary struct {
 }
 
 func (s *Service) ListSessions(ctx context.Context, principal Principal) ([]SessionSummary, error) {
-	rows, err := s.store.Database.QueryContext(ctx, `SELECT id, user_agent, created_at, last_seen_at FROM sessions
+	return s.listSessionsAt(ctx, principal, time.Now())
+}
+
+func (s *Service) listSessionsAt(ctx context.Context, principal Principal, now time.Time) ([]SessionSummary, error) {
+	rows, err := s.store.Database.QueryContext(ctx, `SELECT generation, id, user_agent, created_at, last_seen_at, expires_at FROM sessions
 		WHERE user_id = ? AND awaiting_second_factor = 0 ORDER BY last_seen_at DESC`, principal.UserID)
 	if err != nil {
 		return nil, err
@@ -235,7 +307,15 @@ func (s *Service) ListSessions(ctx context.Context, principal Principal) ([]Sess
 	sessions := []SessionSummary{}
 	for rows.Next() {
 		var summary SessionSummary
-		if err := rows.Scan(&summary.ID, &summary.UserAgent, &summary.CreatedAt, &summary.LastSeenAt); err != nil {
+		var expires string
+		if err := rows.Scan(&summary.Generation, &summary.ID, &summary.UserAgent, &summary.CreatedAt, &summary.LastSeenAt, &expires); err != nil {
+			return nil, err
+		}
+		// Use the same deadlines as session lookup, without updating activity
+		// or waiting for maintenance to remove expired rows.
+		if _, err := sessionIdleTime(summary.LastSeenAt, expires, now); errors.Is(err, errNoSession) {
+			continue
+		} else if err != nil {
 			return nil, err
 		}
 		summary.Current = summary.ID == principal.SessionID
@@ -244,9 +324,10 @@ func (s *Service) ListSessions(ctx context.Context, principal Principal) ([]Sess
 	return sessions, rows.Err()
 }
 
-func (s *Service) RevokeSession(ctx context.Context, principal Principal, sessionID int64) error {
-	_, err := s.store.Database.ExecContext(ctx, `DELETE FROM sessions WHERE id = ? AND user_id = ?`, sessionID, principal.UserID)
-	return err
+func (s *Service) RevokeSession(ctx context.Context, principal Principal, sessionID int64, generation string) error {
+	return s.store.Database.QueryRowContext(ctx, `DELETE FROM sessions
+		WHERE id = ? AND user_id = ? AND generation = ? RETURNING id`,
+		sessionID, principal.UserID, generation).Scan(&sessionID)
 }
 
 func (s *Service) RevokeOtherSessions(ctx context.Context, principal Principal) error {

@@ -22,7 +22,7 @@ import {
   ViewSwitch,
   type GroupView,
 } from "./GroupViews";
-import { CostSummaryLine } from "./CostSummaryLine";
+import { CostSummaryLine, HomeTotal } from "./CostSummaryLine";
 import { RoomDialog } from "./RoomDialog";
 import { useRoomCosts } from "./useRoomCosts";
 import { useGroups } from "./useGroups";
@@ -108,7 +108,12 @@ function GroupList({ kind }: { kind: GroupKind }) {
         }
       />
       <div className={styles.toolbar}>
-        {costs && <CostSummaryLine costs={costs} />}
+        {isRooms && groups && (
+          <div className={styles.costSummary}>
+            <HomeTotal groups={groups} />
+            {costs && <CostSummaryLine costs={costs} />}
+          </div>
+        )}
         <ViewSwitch value={view} onChange={changeView} />
       </div>
       <FormError message={loadError} />

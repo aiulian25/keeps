@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -66,6 +67,9 @@ func TestRestorePausesEveryWorkerAndRecoversRestoredImports(t *testing.T) {
 	if result := client.restore(archive.Body, backupPassphrase); result.Status != http.StatusOK {
 		t.Fatalf("restore: %d %s", result.Status, result.Body)
 	}
+	if err := backup.CheckRecovery(application.Configuration.DataDirectory); err != nil {
+		t.Fatal(err)
+	}
 	time.Sleep(30 * time.Millisecond)
 
 	var oldGeneration int
@@ -100,23 +104,83 @@ func TestRestorePausesEveryWorkerAndRecoversRestoredImports(t *testing.T) {
 	}
 }
 
-// A restore whose instance key cannot be loaded puts the previous data back,
-// checks it opens, removes the rollback copy and keeps serving.
+func TestBrowserRejectsInvalidBackupKeyBeforeSwap(t *testing.T) {
+	server := newTestServer(t)
+	client := server.claimed()
+	archive := client.fetchDownload("/api/v1/backups", map[string]string{"passphrase": backupPassphrase})
+	identity, err := age.NewScryptIdentity(backupPassphrase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.createItem(map[string]any{"name": "After the backup"})
+
+	var attempted atomic.Bool
+	swapData = func(string, string) (string, error) {
+		attempted.Store(true)
+		return "", errors.New("invalid key reached swap")
+	}
+	t.Cleanup(func() { swapData = backup.Swap })
+	for _, size := range []int{31, 33} {
+		// rewriteArchive also updates the manifest's size and checksum.
+		broken := rewriteArchive(t, archive.Body, func(name string, content []byte) ([]byte, bool) {
+			if name == "keys/instance.key" {
+				return bytes.Repeat([]byte{1}, size), true
+			}
+			return content, true
+		})
+		if _, err := backup.Verify(t.Context(), bytes.NewReader(broken), identity, t.TempDir()); !errors.Is(err, backup.ErrInvalidKey) {
+			t.Errorf("verification with %d-byte key: %v", size, err)
+		}
+		// Consent for missing attachments cannot waive the key requirement.
+		result := client.restoreAccepting(broken, true)
+		if attempted.Load() || result.Status != http.StatusBadRequest || result.code() != "backup_damaged" {
+			t.Fatalf("%d-byte key: attempted swap=%t, response %d %s", size, attempted.Load(), result.Status, result.Body)
+		}
+	}
+	if itemCount(server, "After the backup") != 1 || client.do(http.MethodGet, "/api/v1/items", nil).Status != http.StatusOK {
+		t.Fatal("rejecting the invalid keys changed the live installation or signed out the user")
+	}
+}
+
+// Include a trigger only in the backup. It fires after the restored database
+// and key have opened and FinishRestore has deleted the replacement sessions.
+func backupWithRestoreEventFailure(t *testing.T, client *testClient) []byte {
+	t.Helper()
+	db := client.server.application.Store.Database
+	if _, err := db.Exec(`CREATE TRIGGER reject_restore_event BEFORE INSERT ON audit_events
+		WHEN NEW.kind = 'restore_completed' BEGIN SELECT RAISE(ABORT, 'restore event fault'); END`); err != nil {
+		t.Fatal(err)
+	}
+	archive := client.fetchDownload("/api/v1/backups", map[string]string{"passphrase": backupPassphrase})
+	if _, err := db.Exec("DROP TRIGGER reject_restore_event"); err != nil {
+		t.Fatal(err)
+	}
+	if archive.Status != http.StatusOK {
+		t.Fatalf("creating rollback fixture: %d %s", archive.Status, archive.Body)
+	}
+	return archive.Body
+}
+
 func TestFailedRestoreRollsBackAndKeepsServing(t *testing.T) {
 	server := newTestServer(t)
 	client := server.claimed()
 	client.createItem(map[string]any{"name": "In the backup"})
-	archive := client.fetchDownload("/api/v1/backups", map[string]string{"passphrase": backupPassphrase})
-	broken := rewriteArchive(t, archive.Body, func(name string, content []byte) ([]byte, bool) {
-		if name == "keys/instance.key" {
-			return content[:len(content)-1], true
-		}
-		return content, true
-	})
+	archive := backupWithRestoreEventFailure(t, client)
 	client.createItem(map[string]any{"name": "After the backup"})
+	id, path := prepareText(t, server.application)
 
-	if result := client.restore(broken, backupPassphrase); result.code() != "restore_rolled_back" {
-		t.Fatalf("a restore with an unusable key: %d %s", result.Status, result.Body)
+	var swapped atomic.Bool
+	swapData = func(data, staging string) (string, error) {
+		rollback, err := backup.Swap(data, staging)
+		swapped.Store(err == nil)
+		return rollback, err
+	}
+	t.Cleanup(func() { swapData = backup.Swap })
+	if result := client.restore(archive, backupPassphrase); !swapped.Load() || result.code() != "restore_rolled_back" {
+		t.Fatalf("restore event failure: swapped=%t, response %d %s", swapped.Load(), result.Status, result.Body)
+	}
+	if err := backup.CheckRecovery(server.application.Configuration.DataDirectory); err != nil {
+		t.Fatal(err)
 	}
 	if itemCount(server, "After the backup") != 1 {
 		t.Fatal("the previous data is not back")
@@ -126,6 +190,10 @@ func TestFailedRestoreRollsBackAndKeepsServing(t *testing.T) {
 	}
 	if result := client.do(http.MethodGet, "/api/v1/items", nil); result.Status != http.StatusOK {
 		t.Fatalf("Keeps did not resume after a confirmed rollback: %d", result.Status)
+	}
+	checkDownloadPath(t, path, true)
+	if r := client.do(http.MethodGet, downloadPathPrefix+id, nil); r.Status != http.StatusOK || string(r.Body) != "hello" {
+		t.Fatalf("original download lost after rollback, status %d", r.Status)
 	}
 }
 
@@ -139,6 +207,93 @@ func TestUnconfirmedRollbackKeepsKeepsUnavailable(t *testing.T) {
 		t.Fatalf("requests were served after an unconfirmed rollback: %d %s", result.Status, result.Body)
 	}
 	server.application.resumeBackground()
+	cfg := server.application.Configuration
+	if err := server.application.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if app, err := Open(t.Context(), cfg); err == nil {
+		app.Close()
+		t.Fatal("restart ignored pending manual recovery")
+	}
+	// The injected failure left the original installation intact. Simulate
+	// the documented offline acknowledgement after inspection.
+	marker := filepath.Join(cfg.DataDirectory, backup.RecoveryFileName)
+	if err := os.Rename(marker, marker+".reviewed"); err != nil {
+		t.Fatal(err)
+	}
+	app, err := Open(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.Close()
+}
+
+// A failed last move reverses the earlier ones. The original files must
+// actually reopen before the marker and the staged evidence can go away.
+func TestBrowserRestoreReversedMoves(t *testing.T) {
+	for _, failReopen := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failReopen=%t", failReopen), func(t *testing.T) {
+			server := newTestServer(t)
+			client := server.claimed()
+			client.createItem(map[string]any{"name": "original"})
+			archive := client.fetchDownload("/api/v1/backups", map[string]string{"passphrase": backupPassphrase})
+			app := server.application
+			if failReopen {
+				if _, err := app.Store.Database.Exec("UPDATE schema_migrations SET version = 999999 WHERE version = 1"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			swapData = func(data, staging string) (string, error) {
+				if err := os.Remove(filepath.Join(staging, "blobs")); err != nil {
+					return "", err
+				}
+				return backup.Swap(data, staging)
+			}
+			t.Cleanup(func() { swapData = backup.Swap })
+			result := client.restore(archive.Body, backupPassphrase)
+			data := app.Configuration.DataDirectory
+			pending := backup.CheckRecovery(data)
+			if !failReopen {
+				if result.code() != "restore_rolled_back" || pending != nil || itemCount(server, "original") != 1 {
+					t.Fatalf("checked rollback: %s, %v", result.Body, pending)
+				}
+				return
+			}
+			if result.code() != "recovery_needed" || pending == nil {
+				t.Fatalf("unconfirmed rollback: %s, %v", result.Body, pending)
+			}
+			files, err := filepath.Glob(filepath.Join(data, "restore-staging", "*", "keeps.db"))
+			if err != nil || len(files) != 1 || !strings.Contains(pending.Error(), filepath.Dir(files[0])) {
+				t.Fatalf("staged database was lost or unreported: %v, %v, %v", files, err, pending)
+			}
+			if restarted, err := Open(t.Context(), app.Configuration); err == nil {
+				restarted.Close()
+				t.Fatal("reopened after an unconfirmed rollback")
+			}
+		})
+	}
+}
+
+func TestRestoreLockExcludesOnlineCommands(t *testing.T) {
+	data := t.TempDir()
+	online, err := AcquireOnlineLock(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unlock, err := AcquireRestoreLock(data); err == nil {
+		unlock()
+		t.Fatal("restore raced a running online command")
+	}
+	online()
+	restore, err := AcquireRestoreLock(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restore()
+	if unlock, err := AcquireOnlineLock(data); err == nil {
+		unlock()
+		t.Fatal("online command raced a pending swap")
+	}
 }
 
 func stageArchive(t *testing.T, application *Application, archive []byte) string {
@@ -178,6 +333,7 @@ func TestARestoreOutlivesTheBrowserThatStartedIt(t *testing.T) {
 	application := server.application
 	client.createItem(map[string]any{"name": "In the backup"})
 	archive := client.fetchDownload("/api/v1/backups", map[string]string{"passphrase": backupPassphrase}).Body
+	fault := backupWithRestoreEventFailure(t, client)
 	client.createItem(map[string]any{"name": "After the backup"})
 	serving := func(want int) {
 		t.Helper()
@@ -196,14 +352,8 @@ func TestARestoreOutlivesTheBrowserThatStartedIt(t *testing.T) {
 	}
 	serving(http.StatusOK)
 
-	broken := rewriteArchive(t, archive, func(name string, content []byte) ([]byte, bool) {
-		if name == "keys/instance.key" {
-			return content[:len(content)-1], true
-		}
-		return content, true
-	})
-	err := application.swapIn(cancelOnceSwapped(t), stageArchive(t, application, broken))
-	if err == nil || errors.Is(err, errRecoveryNeeded) {
+	err := application.swapIn(cancelOnceSwapped(t), stageArchive(t, application, fault))
+	if err == nil || !strings.Contains(err.Error(), "restore event fault") || errors.Is(err, errRecoveryNeeded) {
 		t.Fatalf("a failed restore whose browser left was not put back cleanly: %v", err)
 	}
 	if itemCount(server, "After the backup") != 1 {

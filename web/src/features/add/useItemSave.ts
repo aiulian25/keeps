@@ -22,7 +22,7 @@ function formErrorFor(error: ApiError) {
  * Runs an item-creating request and goes to the saved item. On any failure
  * the caller keeps its inputs; nothing claims success unless the server did.
  */
-export function useItemSave() {
+export function useItemSave(handleError?: (error: ApiError) => boolean) {
   const navigate = useNavigate();
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState("");
@@ -44,6 +44,9 @@ export function useItemSave() {
     } catch (error) {
       if (!(error instanceof ApiError)) {
         setFormError(ERRORS.generic);
+        return;
+      }
+      if (handleError?.(error)) {
         return;
       }
       setFieldErrors(error.fields);

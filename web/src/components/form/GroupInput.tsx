@@ -18,6 +18,7 @@ function useGroupNames(kind: GroupKind) {
 
 interface SingleGroupProps {
   label: string;
+  error?: string;
   kind: GroupKind;
   value: string;
   onValueChange: (value: string) => void;
@@ -27,6 +28,7 @@ interface SingleGroupProps {
 /** Pick an existing room or category, or type a new name to create it. */
 export function GroupInput({
   label,
+  error,
   kind,
   value,
   onValueChange,
@@ -35,9 +37,9 @@ export function GroupInput({
   const names = useGroupNames(kind);
   const listId = useId();
   return (
-    <FieldShell label={label} optional>
-      {({ id, describedBy }) => (
-        <div className={styles.control}>
+    <FieldShell label={label} optional error={error}>
+      {({ id, describedBy, invalid }) => (
+        <div className={styles.control} data-invalid={invalid || undefined}>
           <input
             id={id}
             className={styles.input}
@@ -46,6 +48,7 @@ export function GroupInput({
             placeholder={placeholder}
             autoComplete="off"
             onChange={(event) => onValueChange(event.target.value)}
+            aria-invalid={invalid || undefined}
             aria-describedby={describedBy}
           />
           <datalist id={listId}>
@@ -61,6 +64,7 @@ export function GroupInput({
 
 interface MultiGroupProps {
   label: string;
+  error?: string;
   kind: GroupKind;
   values: string[];
   onValuesChange: (values: string[]) => void;
@@ -71,6 +75,7 @@ interface MultiGroupProps {
 /** Tags or collections: chips plus a type-to-add input. */
 export function MultiGroupInput({
   label,
+  error,
   kind,
   values,
   onValuesChange,
@@ -103,9 +108,9 @@ export function MultiGroupInput({
     }
   };
   return (
-    <FieldShell label={label} optional>
-      {({ id, describedBy }) => (
-        <div className={styles.control}>
+    <FieldShell label={label} optional error={error}>
+      {({ id, describedBy, invalid }) => (
+        <div className={styles.control} data-invalid={invalid || undefined}>
           {values.map((name) => (
             <span key={name} className={styles.chip}>
               {name}
@@ -130,6 +135,7 @@ export function MultiGroupInput({
             onChange={(event) => setDraft(event.target.value)}
             onKeyDown={onKeyDown}
             onBlur={add}
+            aria-invalid={invalid || undefined}
             aria-describedby={describedBy}
           />
           <datalist id={listId}>

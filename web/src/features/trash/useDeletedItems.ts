@@ -1,55 +1,117 @@
 import { useEffect, useState } from "react";
 import { itemsApi } from "../../api/endpoints";
-import type { ItemPage, ItemSummary } from "../../api/types";
+import type { ItemSummary } from "../../api/types";
 import { PAGE_SIZE } from "../../constants/limits";
 import { errorMessage } from "../account/errors";
 
-const deletedPage = (cursor?: string) =>
-  itemsApi.list({ deleted: true, limit: PAGE_SIZE, cursor });
+interface PageRequest {
+  pages: number;
+  // Only an append can reuse a cursor. A mutation shifts every later page.
+  cursor?: string;
+}
 
-/** Items in the trash, page by page; restore and purge drop them from the list. */
+interface DeletedList {
+  items: ItemSummary[] | null;
+  request: PageRequest;
+  nextCursor?: string;
+  loading: boolean;
+  loadError: string;
+}
+
+async function readPages(request: PageRequest, signal: AbortSignal) {
+  const items: ItemSummary[] = [];
+  let cursor = request.cursor;
+  const limit = cursor ? 1 : request.pages;
+  for (let index = 0; index < limit; index++) {
+    const page = await itemsApi.list(
+      { deleted: true, limit: PAGE_SIZE, cursor },
+      signal,
+    );
+    signal.throwIfAborted();
+    items.push(...page.items);
+    cursor = page.nextCursor;
+    if (!cursor) break;
+  }
+  return { items, nextCursor: cursor };
+}
+
 export function useDeletedItems() {
-  const [items, setItems] = useState<ItemSummary[] | null>(null);
-  const [nextCursor, setNextCursor] = useState<string | undefined>();
-  const [loadError, setLoadError] = useState("");
-
-  const append = (page: ItemPage) => {
-    setItems((current) => [...(current ?? []), ...page.items]);
-    setNextCursor(page.nextCursor);
-    setLoadError("");
-  };
+  const [list, setList] = useState<DeletedList>({
+    items: null,
+    request: { pages: 1 },
+    loading: true,
+    loadError: "",
+  });
+  const { request } = list;
 
   useEffect(() => {
-    let current = true;
-    deletedPage().then(
-      (page) => {
-        if (current) {
-          setItems(page.items);
-          setNextCursor(page.nextCursor);
-        }
+    const controller = new AbortController();
+    readPages(request, controller.signal).then(
+      ({ items, nextCursor }) => {
+        if (controller.signal.aborted) return;
+        setList((current) =>
+          current.request !== request
+            ? current
+            : {
+                ...current,
+                items: request.cursor
+                  ? [...(current.items ?? []), ...items]
+                  : items,
+                nextCursor,
+                loading: false,
+              },
+        );
       },
       (caught) => {
-        if (current) {
-          setLoadError(errorMessage(caught));
-        }
+        if (controller.signal.aborted) return;
+        setList((current) =>
+          current.request !== request
+            ? current
+            : {
+                ...current,
+                loading: false,
+                loadError: errorMessage(caught),
+              },
+        );
       },
     );
-    return () => {
-      current = false;
-    };
-  }, []);
+    return () => controller.abort();
+  }, [request]);
 
+  // Retain the visible rows while rebuilding the requested window. A second
+  // committed change supersedes even an unfinished append or refresh.
   const drop = (id: number) =>
-    setItems((current) => current?.filter((item) => item.id !== id) ?? null);
+    setList((current) => ({
+      items: current.items?.filter((item) => item.id !== id) ?? null,
+      request: { pages: current.request.pages },
+      loading: true,
+      loadError: "",
+    }));
 
   return {
-    items,
-    loadError,
-    hasMore: Boolean(nextCursor),
+    items: list.items,
+    loading: list.loading,
+    loadError: list.loadError,
+    hasMore: Boolean(list.nextCursor),
     loadMore: () =>
-      deletedPage(nextCursor).then(append, (caught) =>
-        setLoadError(errorMessage(caught)),
-      ),
+      setList((current) => {
+        if (current.loading || !current.nextCursor) return current;
+        return {
+          ...current,
+          loading: true,
+          request: {
+            pages: current.request.pages + 1,
+            cursor: current.nextCursor,
+          },
+        };
+      }),
+    retry: () =>
+      setList((current) => ({
+        ...current,
+        loading: true,
+        loadError: "",
+        request: { ...current.request },
+      })),
     restore: async (id: number) => {
       await itemsApi.restore(id);
       drop(id);

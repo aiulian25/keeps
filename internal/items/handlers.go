@@ -13,11 +13,9 @@ import (
 )
 
 const (
-	idempotencyHeader = "Idempotency-Key"
-	ifMatchHeader     = "If-Match"
-	etagHeader        = "ETag"
-	maximumKeyLength  = 100
-	maintenanceEvery  = time.Hour
+	ifMatchHeader    = "If-Match"
+	etagHeader       = "ETag"
+	maintenanceEvery = time.Hour
 )
 
 var errMissingRevision = httpapi.NewError(http.StatusPreconditionRequired, "revision_required", "Reload the item before saving.")
@@ -89,10 +87,7 @@ func (s *Service) Routes(mux *http.ServeMux, protect func(http.Handler) http.Han
 			return err
 		}
 		principal := auth.PrincipalFromRequest(request)
-		key := request.Header.Get(idempotencyHeader)
-		if len(key) > maximumKeyLength {
-			key = key[:maximumKeyLength]
-		}
+		key := request.Header.Get(IdempotencyHeader)
 		item, err := s.Create(request.Context(), principal.HouseholdID, principal.UserID, key, input, nil)
 		if err != nil {
 			return err

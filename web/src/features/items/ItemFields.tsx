@@ -104,18 +104,21 @@ export function ItemFields({
       <Disclosure
         summary={COMMON.moreDetails}
         openSummary={COMMON.fewerDetails}
-        defaultOpen={
-          detailsOpen ||
+        defaultOpen={detailsOpen}
+        revealOn={
           Object.keys(errors).some(
             (key) =>
               key !== "name" && key !== "pricePaid" && key !== "purchaseDate",
           )
+            ? errors
+            : undefined
         }
       >
         {detailsStart}
         <div className={styles.pair}>
           <GroupInput
             label={ITEM_COPY.room}
+            error={errors.room}
             kind="rooms"
             value={value.room}
             onValueChange={(next) => set("room", next)}
@@ -123,6 +126,7 @@ export function ItemFields({
           />
           <GroupInput
             label={ITEM_COPY.category}
+            error={errors.category}
             kind="categories"
             value={value.category}
             onValueChange={(next) => set("category", next)}
@@ -132,6 +136,7 @@ export function ItemFields({
         <div className={styles.pair}>
           <MultiGroupInput
             label={ITEM_COPY.tags}
+            error={errors.tags}
             kind="tags"
             values={value.tags}
             onValuesChange={(next) => set("tags", next)}
@@ -140,6 +145,7 @@ export function ItemFields({
           />
           <MultiGroupInput
             label={ITEM_COPY.collections}
+            error={errors.collections}
             kind="collections"
             values={value.collections}
             onValuesChange={(next) => set("collections", next)}

@@ -18,7 +18,7 @@ interface ReauthValue {
   withReauthentication: <Result>(
     action: () => Promise<Result>,
   ) => Promise<Result>;
-  /** For native form downloads, which can't be retried: confirm first when needed. */
+  /** Confirm before preparing a backup or export, or uploading a restore. */
   ensureRecentlyConfirmed: () => Promise<void>;
 }
 

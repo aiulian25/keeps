@@ -124,11 +124,13 @@ function PdfPage({
 function PdfPages({
   bytes,
   zoom,
+  previewPages,
   onPageCount,
   onVisiblePage,
 }: {
   bytes: ArrayBuffer;
   zoom: number;
+  previewPages: number;
   onPageCount: (count: number) => void;
   onVisiblePage: (page: number) => void;
 }) {
@@ -205,14 +207,13 @@ function PdfPages({
   if (failed) {
     return <p className={styles.message}>{VIEWER_COPY.failed}</p>;
   }
-  const shown = Math.min(document?.numPages ?? 0, MAXIMUM_PAGES_SHOWN);
   return (
     <div ref={container} className={styles.pages}>
       {document === null && (
         <p className={styles.message}>{VIEWER_COPY.loading}</p>
       )}
       {document !== null &&
-        Array.from({ length: shown }, (_, index) => (
+        Array.from({ length: previewPages }, (_, index) => (
           <PdfPage
             key={index}
             document={document}
@@ -221,10 +222,8 @@ function PdfPages({
             width={width}
           />
         ))}
-      {document !== null && document.numPages > MAXIMUM_PAGES_SHOWN && (
-        <p className={styles.message}>
-          {VIEWER_COPY.truncated(MAXIMUM_PAGES_SHOWN)}
-        </p>
+      {document !== null && document.numPages > previewPages && (
+        <p className={styles.message}>{VIEWER_COPY.truncated(previewPages)}</p>
       )}
     </div>
   );
@@ -243,6 +242,7 @@ export function DocumentViewer({
   const [failed, setFailed] = useState(false);
   const [zoom, setZoom] = useState(1);
   const [pageCount, setPageCount] = useState(0);
+  const previewPages = Math.min(pageCount, MAXIMUM_PAGES_SHOWN);
   const [visiblePage, setVisiblePage] = useState(1);
   const isPdf = attachment.mediaType === PDF_MEDIA_TYPE;
   const goToPage = (page: number) =>
@@ -347,6 +347,7 @@ export function DocumentViewer({
           attachmentId={attachment.id}
           currentPage={visiblePage}
           pageCount={pageCount}
+          previewPages={previewPages}
           onGoTo={goToPage}
         />
       )}
@@ -362,6 +363,7 @@ export function DocumentViewer({
           <PdfPages
             bytes={bytes}
             zoom={zoom}
+            previewPages={previewPages}
             onPageCount={setPageCount}
             onVisiblePage={setVisiblePage}
           />
